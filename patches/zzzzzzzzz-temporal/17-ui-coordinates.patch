@@ -1,0 +1,277 @@
+--- a/graphics/d3d8-wgpu/src/d3d9/draw.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw.rs
+@@ -36,6 +36,52 @@
+ use geometry::*;
+ mod trace;
+ pub(crate) mod uber;
++
++// Screen-space vertices are in guest pixels. The viewport applied to the
++// render pass stays physical. Only the inverse transform for POSITIONT needs
++// the layout active on the guest thread when the command is recorded.
++#[repr(C)]
++pub struct FablePixelRatio {
++    x: f32,
++    y: f32,
++}
++
++type PixelRatio = extern "C" fn() -> FablePixelRatio;
++static PIXEL_RATIO: std::sync::OnceLock<PixelRatio> = std::sync::OnceLock::new();
++
++#[unsafe(no_mangle)]
++pub extern "C" fn fable_set_pixel_ratio_callback(callback: PixelRatio) {
++    let _ = PIXEL_RATIO.set(callback);
++}
++
++fn guest_pixels([x, y, w, h]: [f32; 4], ratio: FablePixelRatio) -> [f32; 4] {
++    // D3D9 uses integer pixel centres. Preserve the edge at -0.5 when
++    // changing pixel density, including for nonzero viewport origins.
++    [
++        (x + 0.5) * ratio.x - 0.5,
++        (y + 0.5) * ratio.y - 0.5,
++        w * ratio.x,
++        h * ratio.y,
++    ]
++}
++
++fn ff_viewport(vp: &super::state::Viewport, transformed: bool) -> [f32; 4] {
++    let physical = [vp.x as f32, vp.y as f32, vp.width as f32, vp.height as f32];
++    if transformed && let Some(callback) = PIXEL_RATIO.get() {
++        return guest_pixels(physical, callback());
++    }
++    physical
++}
++
++#[test]
++fn positiont_tracks_pixel_edges_and_offcentre_viewports() {
++    let rect = [416.0, 270.0, 1728.0, 1080.0];
++    let at = |x, y| guest_pixels(rect, FablePixelRatio { x, y });
++    assert_eq!(at(1.0, 1.0), rect);
++    assert_eq!(at(0.5, 0.5), [207.75, 134.75, 864.0, 540.0]);
++    let [x, y, w, h] = at(0.75, 0.625);
++    assert_eq!((x + w + 0.5, y + h + 0.5), (2144.5 * 0.75, 1350.5 * 0.625));
++}
+
+ type PipelineCallbacks = (extern "C" fn() -> bool, extern "C" fn());
+ static PIPELINE_CALLBACKS: std::sync::OnceLock<PipelineCallbacks> = std::sync::OnceLock::new();
+@@ -928,6 +974,7 @@
+         stage_coords.push((coord, transform));
+     }
+     let vp = state.viewport();
++    let [x, y, width, height] = ff_viewport(vp, transformed);
+     let mut out = Vec::new();
+     out.try_reserve_exact(
+         order
+@@ -983,8 +1030,8 @@
+             let w = 1.0 / p[3];
+             let dz = vp.max_z - vp.min_z;
+             [
+-                ((p[0] - vp.x as f32) / vp.width as f32 * 2.0 - 1.0) * w,
+-                (1.0 - (p[1] - vp.y as f32) / vp.height as f32 * 2.0) * w,
++                ((p[0] - x) / width * 2.0 - 1.0) * w,
++                (1.0 - (p[1] - y) / height * 2.0) * w,
+                 if dz == 0.0 {
+                     0.0
+                 } else {
+--- a/graphics/d3d8-wgpu/src/d3d9/draw/ffvs.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw/ffvs.rs
+@@ -199,7 +199,7 @@
+     for row in normal_matrix {
+         u.extend_from_slice(&[row[0], row[1], row[2], 0.0]);
+     }
+-    u.extend_from_slice(&[vp.x as f32, vp.y as f32, vp.width as f32, vp.height as f32]);
++    u.extend_from_slice(&ff_viewport(vp, transformed));
+     u.extend_from_slice(&[vp.min_z, vp.max_z - vp.min_z, 0.0, 0.0]);
+     let material = state.material().map(f32::from_bits);
+     u.extend_from_slice(&material[..16]);
+--- a/dx/d3d9.cpp
++++ b/dx/d3d9.cpp
+@@ -6561,6 +6561,8 @@
+     }
+     recomp::d3d::ViewportResult result = dev->d3d9_device->viewport();
+     if (d3d_bridge_ok(result.status)) {
++        // Return the same guest-space rectangle that SetViewport accepted.
++        fable_ui::current.inverse().viewport(result.viewport);
+         wr32(v, result.viewport.x);
+         wr32(v + 4, result.viewport.y);
+         wr32(v + 8, result.viewport.width);
+@@ -6730,6 +6732,7 @@
+ };
+
+ void d3d9_reset() {
++    fable_ui::current = {};
+     fable_programs().clear();
+     win32_d3d_cursor_visible(0, false);
+     g_scratch = 0;
+@@ -7618,6 +7621,14 @@
+ // have no link dependency on the Metal renderer.
+ extern "C" void fable_set_pipeline_callbacks(bool (*)(), void (*)());
+
++struct FablePixelRatio { float x, y; };
++extern "C" void fable_set_pixel_ratio_callback(FablePixelRatio (*)());
++static FablePixelRatio fable_pixel_ratio() {
++    const auto &layout = fable_ui::current;
++    if (!layout.owner) return {1.0f, 1.0f};
++    return {float(layout.logical_w) / layout.width, float(layout.logical_h) / layout.height};
++}
++
+ void d3d9_register() {
+     static bool done = false;
+     if (done)
+@@ -7625,6 +7636,7 @@
+     done = true;
+
+     fable_set_pipeline_callbacks(fable_render_wait_begin, fable_render_wait_end);
++    fable_set_pixel_ratio_callback(fable_pixel_ratio);
+     d3d9_IDirect3D9_host::define("d3d9.dll", "IDirect3D9");
+     d3d9_IDirect3DDevice9_host::define("d3d9.dll", "IDirect3DDevice9");
+     d3d9_IDirect3DResource9_host::define("d3d9.dll", "IDirect3DResource9");
+--- a/runtime/fable_ui.h
++++ b/runtime/fable_ui.h
+@@ -10,6 +10,9 @@
+     uint32_t owner, width, height, logical_w, logical_h;
+     static constexpr uint32_t convert(uint32_t value, uint32_t src, uint32_t dst) {
+         return uint32_t((uint64_t(value) * dst + src / 2) / src);
++    }
++    Layout inverse() const {
++        return {owner, logical_w, logical_h, width, height};
+     }
+     bool fits(uint32_t x, uint32_t y, uint32_t w, uint32_t h) const {
+         return owner && x < logical_w && y < logical_h && w && h &&
+@@ -45,4 +48,47 @@
+         ? 1080 : Layout::convert(h, percent, 100);
+     return {owner, w, h, Layout::convert(w, h, logical_h), logical_h};
+ }
++
++// The current target's +194/+198 may already be logical when the display
++// manager rebuilds its factors. Always start with the window's native extent.
++inline Layout for_target(uint32_t owner, uint32_t caller, uint32_t surface, uint32_t back,
++                         uint32_t w, uint32_t h, uint32_t percent) {
++    switch (caller) {
++    case 0x009bfe5du: // reset notifications
++    case 0x009bf265u: // direct bind
++    case 0x009c103au: // device init
++        break;
++    case 0x009bf1abu: // bind/restore a saved surface
++    case 0x009bea26u: // recompute factors without rebinding
++        if (!surface || surface != back) return {};
++        break;
++    default:
++        return {};
++    }
++    return calculate(owner, w, h, percent);
++}
++
++// Move only the cursor observer in the temporary event snapshot. Keep the
++// live subscription list, node links and relative order of controls intact.
++template<class Valid, class Read, class Write>
++inline void cursor_first(uint32_t head, uint32_t observer, Valid valid, Read read, Write write) {
++    if (!head || !observer || !valid(head)) return;
++    const uint32_t first = read(head);
++    uint32_t node = first, prev = head;
++    for (unsigned i = 0; i < 256 && node != head; ++i) {
++        if (!node || !valid(node) || read(node + 4) != prev) return;
++        if (read(node + 8) == observer) {
++            if (node == first) return;
++            while (node != first) {
++                const uint32_t before = read(node + 4);
++                write(node + 8, read(before + 8));
++                node = before;
++            }
++            write(first + 8, observer);
++            return;
++        }
++        prev = node;
++        node = read(node);
++    }
++}
+ } // namespace fable_ui
+--- a/runtime/call_trace.cpp
++++ b/runtime/call_trace.cpp
+@@ -93,6 +93,7 @@
+     bool trace_action;
+     bool measurement_display;
+     bool shadow_resolution;
++    bool modal_snapshot;
+     uint32_t ui_percent;
+     uint32_t index; // index into the owning table
+     const RecompModule *module;
+@@ -413,18 +414,36 @@
+         trace_hero(c->r[R_EAX]);
+         return;
+     }
++    if (st->modal_snapshot) {
++        // Steam 41dc9109: 0055cb10 snapshots the modal listener list at
++        // manager+0xc. Only event 0x19 moves the cursor. Controls sample
++        // its position synchronously, so they must see this event's delta.
++        const uint32_t sp = c->r[R_ESP], out = c->r[R_ECX];
++        const bool motion = read_stack(sp, 0) == 0x0055cb56u && read_stack(sp, 0x1c) == 0x19;
++        const uint32_t list = motion ? read_stack(sp, 4) : 0;
++        const uint32_t cursor = list >= 12 && gm_valid(list - 12, 0xbc)
++            ? rd32(list - 12 + 0xb8) : 0;
++        if (st->next) st->next(c, st->index);
++        else recomp_base_ptrs[st->index](c);
++        if (cursor && gm_valid(cursor, 8) && out && gm_valid(out, 4) && c->r[R_EAX] == out) {
++            fable_ui::cursor_first(rd32(out), cursor + 4,
++                [](uint32_t p) { return gm_valid(p, 12); },
++                [](uint32_t p) { return rd32(p); },
++                [](uint32_t p, uint32_t v) { wr32(p, v); });
++        }
++        return;
++    }
+     if (st->ui_percent) {
+-        // Steam 41dc9109. Set UI units before CDisplayManager computes
+-        // its fixed-point factors for the back buffer. A texture bind
+-        // (009bf1ab) ends this scope, even for full-size textures.
++        // Steam 41dc9109. A surface restore (009bf1ab) can bind either a
++        // texture or the real back buffer saved across a screen effect.
++        // Match COM identities, even if a texture is the same size.
+         const uint32_t caller = read_stack(c->r[R_ESP], 0);
+         const uint32_t display = c->r[R_ECX];
+         auto &layout = fable_ui::current;
+         layout = {};
+-        if ((caller == 0x009bf265u || caller == 0x009c103au) &&
+-            display && gm_valid(display, 0x1f4)) {
+-            layout = fable_ui::calculate(display, rd32(display + 0x194),
+-                                        rd32(display + 0x198), st->ui_percent);
++        if (display && gm_valid(display, 0x1f4)) {
++            layout = fable_ui::for_target(display, caller, rd32(display + 0x10), rd32(display + 0x30),
++                                          rd32(display + 0x18c), rd32(display + 0x190), st->ui_percent);
+             if (layout.owner) {
+                 wr32(display + 0x194, layout.logical_w);
+                 wr32(display + 0x198, layout.logical_h);
+@@ -774,9 +793,10 @@
+     const char *map_size = getenv("FABLE_SHADOW_SIZE");
+     const bool shadow_hd = strcmp(RECOMP_GAME_ID, "fable-tlc") == 0 &&
+                            map_size && strcmp(map_size, "2048") == 0;
+-    const uint32_t ui_percent = !strcmp(RECOMP_GAME_ID, "fable-tlc")
++    const bool fable = !strcmp(RECOMP_GAME_ID, "fable-tlc");
++    const uint32_t ui_percent = fable
+         ? fable_ui::preference(getenv("FABLE_UI_SCALE")) : 0;
+-    if ((!spec || !*spec) && !pace && !set_mode && !trace_player && !shadow_hd && !ui_percent)
++    if ((!spec || !*spec) && !pace && !set_mode && !trace_player && !shadow_hd && !fable)
+         return;
+     if (!RECOMP_CALL_HOOKS) {
+         fprintf(stderr, "[recomp] RECOMP_TRACE_CALLS ignored: this build has no call hooks "
+@@ -825,10 +845,19 @@
+             if (g_trace_count > slot) g_traces[slot].measurement_display = true;
+         }
+     }
++    if (fable) {
++        const uint32_t slot = g_trace_count;
++        arm(nullptr, 0x0055cf50u, "Fable modal cursor", nullptr, 0);
++        if (g_trace_count > slot) g_traces[slot].modal_snapshot = true;
++    }
+     if (ui_percent) {
+-        const uint32_t slot = g_trace_count;
+-        arm(nullptr, 0x009be980u, "Fable UI coordinates", nullptr, 0);
+-        if (g_trace_count > slot) g_traces[slot].ui_percent = ui_percent;
++        // A mode reset also writes +194/+198 directly. Set the logical
++        // extent before client callbacks can cache physical coordinates.
++        for (uint32_t addr : {0x009be980u, 0x009bf550u}) {
++            const uint32_t slot = g_trace_count;
++            arm(nullptr, addr, "Fable UI coordinates", nullptr, 0);
++            if (g_trace_count > slot) g_traces[slot].ui_percent = ui_percent;
++        }
+     }
+     if (shadow_hd) {
+         const uint32_t slot = g_trace_count;

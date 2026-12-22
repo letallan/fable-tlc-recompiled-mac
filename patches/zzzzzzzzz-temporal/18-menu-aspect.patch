@@ -1,0 +1,64 @@
+--- a/runtime/fable_ui.h
++++ b/runtime/fable_ui.h
+@@ -10,6 +10,17 @@
+     uint32_t owner, width, height, logical_w, logical_h;
+     static constexpr uint32_t convert(uint32_t value, uint32_t src, uint32_t dst) {
+         return uint32_t((uint64_t(value) * dst + src / 2) / src);
++    }
++    // The PC menus use square pixels at 1024x768 and above. In smaller
++    // layouts the guest stretches both axes independently to fill the
++    // screen. Fit the artwork to the shorter axis, preserving its anchors.
++    bool fit_menu(float &x, float &y) const {
++        if (!owner || (logical_w >= 1024 && logical_h >= 768) ||
++            !(x > 0 && y > 0) || x == y) return false;
++        const float factor = x < y ? x : y;
++        if (factor >= 1) return false;
++        x = y = factor;
++        return true;
+     }
+     Layout inverse() const {
+         return {owner, logical_w, logical_h, width, height};
+--- a/runtime/call_trace.cpp
++++ b/runtime/call_trace.cpp
+@@ -94,6 +94,7 @@
+     bool measurement_display;
+     bool shadow_resolution;
+     bool modal_snapshot;
++    bool menu_scale;
+     uint32_t ui_percent;
+     uint32_t index; // index into the owning table
+     const RecompModule *module;
+@@ -430,6 +431,22 @@
+                 [](uint32_t p) { return gm_valid(p, 12); },
+                 [](uint32_t p) { return rd32(p); },
+                 [](uint32_t p, uint32_t v) { wr32(p, v); });
++        }
++        return;
++    }
++    if (st->menu_scale) {
++        // Steam 41dc9109. The shared PC menu scale helper returns a pair
++        // of floats in the caller's buffer. Keep the guest's choice of
++        // layout, including its 1:1 path and any offscreen targets.
++        const uint32_t out = read_stack(c->r[R_ESP], 4);
++        if (st->next) st->next(c, st->index);
++        else recomp_base_ptrs[st->index](c);
++        if (out && c->r[R_EAX] == out && gm_valid(out, 8) && rd8(0x013b8768u)) {
++            float x = rdf32(out), y = rdf32(out + 4);
++            if (fable_ui::current.fit_menu(x, y)) {
++                wrf32(out, x);
++                wrf32(out + 4, y);
++            }
+         }
+         return;
+     }
+@@ -851,6 +868,10 @@
+         if (g_trace_count > slot) g_traces[slot].modal_snapshot = true;
+     }
+     if (ui_percent) {
++        const uint32_t menu_slot = g_trace_count;
++        arm(nullptr, 0x0041cf47u, "Fable PC menu scale", nullptr, 0);
++        if (g_trace_count > menu_slot) g_traces[menu_slot].menu_scale = true;
++
+         // A mode reset also writes +194/+198 directly. Set the logical
+         // extent before client callbacks can cache physical coordinates.
+         for (uint32_t addr : {0x009be980u, 0x009bf550u}) {

@@ -11,6 +11,7 @@ import runpy
 import shutil
 import subprocess
 import tempfile
+from apfs import copy2_fresh
 from build_renderer import build_dependencies
 
 
@@ -70,12 +71,17 @@ def prepare_toolkit(app, destination, *, upstream_wgpu=False):
     if not stamp.exists() or stamp.read_text() != signature or not kit.is_dir():
         with tempfile.TemporaryDirectory(dir=destination) as tmp:
             source = Path(tmp) / "kit"
-            shutil.copytree(resources / "kit", source, symlinks=True)
+            shutil.copytree(resources / "kit", source, symlinks=True, copy_function=copy2_fresh)
             for patch in patches:
                 subprocess.run(["/usr/bin/patch", "-t", "-p1", "-i", str(patch)], cwd=source, check=True)
-            kit.mkdir(exist_ok=True)
-            subprocess.run(["/usr/bin/rsync", "-rclp", "--delete", str(source) + "/", str(kit) + "/"],
-                           check=True)
+            if kit.exists() or kit.is_symlink():
+                if kit.is_symlink() or not kit.is_dir():
+                    raise ValueError(f"Expected a local toolkit directory: {kit}")
+                subprocess.run(["/usr/bin/rsync", "-rclp", "--delete", str(source) + "/", str(kit) + "/"],
+                               check=True)
+            else:
+                # Preserve the clones in a new build or installer staging tree.
+                source.rename(kit)
         stamp.write_text(signature)
     dependencies = build_dependencies(kit, resources / "dependencies", upstream_wgpu=upstream_wgpu)
     for name, target in (("sources", resources / "sources"), ("dependencies", dependencies)):

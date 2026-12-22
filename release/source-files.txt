@@ -208,6 +208,8 @@ patches/zzzzzzzzz-temporal/13-indexed-test.patch
 patches/zzzzzzzzz-temporal/14-audio-wait.patch
 patches/zzzzzzzzz-temporal/15-hidden.patch
 patches/zzzzzzzzz-temporal/16-event-mixer.patch
+patches/zzzzzzzzz-temporal/17-ui-coordinates.patch
+patches/zzzzzzzzz-temporal/18-menu-aspect.patch
 release/Read Me.txt
 release/source-files.txt
 release/upstream-paths.sha256
@@ -215,6 +217,7 @@ tools/analyze_pacing.py
 tools/analyze_producer.py
 tools/analyze_sample.py
 tools/analyze_spikes.py
+tools/apfs.py
 tools/build_game.py
 tools/build_launcher.py
 tools/build_renderer.py
@@ -276,6 +279,7 @@ tools/tests/test_analyze_pacing.py
 tools/tests/test_analyze_producer.py
 tools/tests/test_analyze_sample.py
 tools/tests/test_analyze_spikes.py
+tools/tests/test_apfs.py
 tools/tests/test_arena_hints.py
 tools/tests/test_check_method_dispatch.py
 tools/tests/test_crt_hints.py

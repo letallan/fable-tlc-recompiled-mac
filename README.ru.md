@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/letallan/fable-tlc-recompiled-mac/releases/download/v0.1.0-preview.3/Fable-TLC-Recompiler-0.1.0-preview.3-macOS-arm64.zip">Скачать установщик для Mac</a></strong> ·
+  <strong><a href="https://github.com/letallan/fable-tlc-recompiled-mac/releases/download/v0.1.0-preview.4/Fable-TLC-Recompiler-0.1.0-preview.4-macOS-arm64.zip">Скачать установщик для Mac</a></strong> ·
   <a href="https://fable-tlc-mac.knobbyghat128.chatgpt.site/?lang=ru#trailer">Смотреть трейлер</a> ·
   <a href="https://fable-tlc-mac.knobbyghat128.chatgpt.site/?lang=ru#press">Для прессы</a> ·
   <a href="README.md">English</a>
@@ -13,14 +13,16 @@
 
 Из вашей Steam-копии **Fable: The Lost Chapters** можно собрать нативную игру для Mac с Apple Silicon. Перетащите папку с игрой в установщик, дайте Mac несколько минут на сборку — и добро пожаловать в Альбион. Исходные файлы останутся нетронутыми.
 
-**Preview 3** работает на ARM64 и выводит графику через Metal. Для игры не нужно устанавливать Windows, CrossOver или отдельный Recomp Toolkit. Это независимый фанатский проект. В архиве есть всё для рекомпиляции, кроме самой игры.
+**Preview 4** работает на ARM64 и выводит графику через Metal. Для игры не нужно устанавливать Windows, CrossOver или отдельный Recomp Toolkit. Это независимый фанатский проект. В архиве есть всё для рекомпиляции, кроме самой игры.
+
+**В Preview 4** исправили положение героя на мосту, кнопку «ОК» после сохранения и пропорции карт и превью способностей при увеличенном интерфейсе. Если у вас Preview 3, выберите **Обновить** или **Пересобрать** в новом установщике. [Все изменения](RELEASE_NOTES.md)
 
 ## Первая дорога в Оуквейл
 
 Понадобятся Mac с Apple Silicon, около **15 ГБ** свободного места и оригинальные файлы английской Windows-версии [Fable: The Lost Chapters из Steam](https://store.steampowered.com/app/204030/). Fable Anniversary не подойдёт. Если игра установлена на ПК, перенесите на Mac **папку целиком**. Внутри должны быть `Fable.exe` и `data`. Для сборки достаточно бесплатных инструментов Apple. Платная учётная запись разработчика не нужна.
 
 > [!IMPORTANT]
-> У этой версии **локальная подпись ad hoc**. Она **не проходила нотарификацию Apple**. Скачивайте архив со [страницы выпуска](https://github.com/letallan/fable-tlc-recompiled-mac/releases/tag/v0.1.0-preview.3) и сверяйте контрольную сумму с `SHA256SUMS`. Если macOS не может проверить разработчика, следуйте [инструкции Apple](https://support.apple.com/ru-ru/102445), только если доверяете источнику и сумма совпала. Отключать Gatekeeper не нужно.
+> У этой версии **локальная подпись ad hoc**. Она **не проходила нотарификацию Apple**. Скачивайте архив со [страницы выпуска](https://github.com/letallan/fable-tlc-recompiled-mac/releases/tag/v0.1.0-preview.4) и сверяйте контрольную сумму с `SHA256SUMS`. Если macOS не может проверить разработчика, следуйте [инструкции Apple](https://support.apple.com/ru-ru/102445), только если доверяете источнику и сумма совпала. Отключать Gatekeeper не нужно.
 
 1. **Откройте установщик.** Распакуйте архив **macOS-arm64.zip** и запустите **Fable TLC Installer.app**. Если установщик не нашёл Apple Command Line Tools, откройте Терминал, выполните `xcode-select --install` и следуйте подсказкам. Затем нажмите **Проверить ещё раз**.
 2. **Перетащите в окно папку с игрой из Steam.** Оставьте место установки `~/Applications/fable-tlc` или выберите другую отдельную папку. Нажмите **Установить Fable**. Сборку можно приостановить и продолжить при следующем запуске установщика.
@@ -31,7 +33,7 @@
 <details>
 <summary><strong>Как проверить архив, обновиться или перенести игру</strong></summary>
 
-Откройте Терминал и введите `shasum -a 256`. Поставьте пробел, перетащите ZIP в окно и нажмите Return. Сравните длинную строку со значением напротив `macOS-arm64.zip` в файле [SHA256SUMS](https://github.com/letallan/fable-tlc-recompiled-mac/releases/download/v0.1.0-preview.3/SHA256SUMS). При несовпадении остановитесь. Такая проверка подтверждает совпадение файла с архивом выпуска. Нотарификация Apple остаётся отдельной процедурой.
+Откройте Терминал и введите `shasum -a 256`. Поставьте пробел, перетащите ZIP в окно и нажмите Return. Сравните длинную строку со значением напротив `macOS-arm64.zip` в файле [SHA256SUMS](https://github.com/letallan/fable-tlc-recompiled-mac/releases/download/v0.1.0-preview.4/SHA256SUMS). При несовпадении остановитесь. Такая проверка подтверждает совпадение файла с архивом выпуска. Нотарификация Apple остаётся отдельной процедурой.
 
 **Обновление** — выйдите из игры, скопируйте всю папку сохранений в надёжное место и выберите **Обновить** или **Пересобрать** в новом установщике. Если заменить только лаунчер, сама игра останется прежней.
 

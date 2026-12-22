@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/letallan/fable-tlc-recompiled-mac/releases/download/v0.1.0-preview.3/Fable-TLC-Recompiler-0.1.0-preview.3-macOS-arm64.zip">Download the Mac installer</a></strong> ·
+  <strong><a href="https://github.com/letallan/fable-tlc-recompiled-mac/releases/download/v0.1.0-preview.4/Fable-TLC-Recompiler-0.1.0-preview.4-macOS-arm64.zip">Download the Mac installer</a></strong> ·
   <a href="https://fable-tlc-mac.knobbyghat128.chatgpt.site/#trailer">Watch the trailer</a> ·
   <a href="https://fable-tlc-mac.knobbyghat128.chatgpt.site/#press">Press kit</a> ·
   <a href="README.ru.md">По-русски</a>
@@ -13,14 +13,16 @@
 
 Turn your own Steam copy of **Fable: The Lost Chapters** into a native Apple Silicon game. Drop the game folder into the installer, give your Mac a few minutes to compile it and launch straight into Albion. The original files stay untouched.
 
-**Preview 3** runs on ARM64 with Metal graphics. The installer includes the recompiler. You can play without Windows, CrossOver or a separate toolkit. This independent fan project requires your own game files.
+**Preview 4** runs on ARM64 with Metal graphics. The installer includes the recompiler. You can play without Windows, CrossOver or a separate toolkit. This independent fan project requires your own game files.
+
+**New in Preview 4** · Larger UI settings now keep the Hero in place on the bridge, the save confirmation on screen and the maps and skill previews round. Coming from Preview 3? Select **Update** or **Rebuild** in the new installer. [Release notes](RELEASE_NOTES.md)
 
 ## Your first trip to Oakvale
 
 You'll need about **15 GB** of free space on an Apple Silicon Mac and the unmodified English Windows files for [Fable: The Lost Chapters on Steam](https://store.steampowered.com/app/204030/). Fable Anniversary won't work. If your game is on a PC, copy the **whole folder** containing `Fable.exe` and `data` to your Mac. Apple's free Command Line Tools are enough to build the game. No paid developer account is required.
 
 > [!IMPORTANT]
-> This preview is **ad hoc signed** and **has no Apple notarization**. Download it from [the project release](https://github.com/letallan/fable-tlc-recompiled-mac/releases/tag/v0.1.0-preview.3) and check the archive against `SHA256SUMS`. If macOS blocks an unverified developer, follow [Apple's instructions](https://support.apple.com/en-us/102445) only if you trust the source and the checksum matches. Leave Gatekeeper enabled.
+> This preview is **ad hoc signed** and **has no Apple notarization**. Download it from [the project release](https://github.com/letallan/fable-tlc-recompiled-mac/releases/tag/v0.1.0-preview.4) and check the archive against `SHA256SUMS`. If macOS blocks an unverified developer, follow [Apple's instructions](https://support.apple.com/en-us/102445) only if you trust the source and the checksum matches. Leave Gatekeeper enabled.
 
 1. **Open the installer.** Unzip the **macOS-arm64.zip** file and open **Fable TLC Installer.app**. If the check for Apple Command Line Tools fails, open Terminal, run `xcode-select --install` and follow the prompt. Then choose **Check again**.
 2. **Drop in your Steam folder.** Leave the destination at `~/Applications/fable-tlc` or pick a separate folder. Select **Install Fable**. You can pause and resume from this installer.
@@ -31,7 +33,7 @@ You'll need about **15 GB** of free space on an Apple Silicon Mac and the unmodi
 <details>
 <summary><strong>Checking the download, updating or moving the game</strong></summary>
 
-For the installer ZIP, type `shasum -a 256` in Terminal, add a space, drag the ZIP into the window and press Return. Compare the long string with the line ending in `macOS-arm64.zip` in the release's [SHA256SUMS](https://github.com/letallan/fable-tlc-recompiled-mac/releases/download/v0.1.0-preview.3/SHA256SUMS). If it differs, stop. A matching checksum confirms the downloaded bytes match that release. It does not replace Apple's review.
+For the installer ZIP, type `shasum -a 256` in Terminal, add a space, drag the ZIP into the window and press Return. Compare the long string with the line ending in `macOS-arm64.zip` in the release's [SHA256SUMS](https://github.com/letallan/fable-tlc-recompiled-mac/releases/download/v0.1.0-preview.4/SHA256SUMS). If it differs, stop. A matching checksum confirms the downloaded bytes match that release. It does not replace Apple's review.
 
 **Updating** — Quit the game, back up your whole saves folder and choose **Update** or **Rebuild** in the new installer. Replacing only the launcher leaves the old game executable in place.
 

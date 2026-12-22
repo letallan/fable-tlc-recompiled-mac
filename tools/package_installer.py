@@ -12,13 +12,14 @@ import tempfile
 import tomllib
 from pathlib import Path
 
+from apfs import copy2_fresh
 from build_game import ROOT, prepare_toolkit
 
 
 NAME = 'Fable TLC Installer.app'
 BUNDLE_ID = 'dev.fablerecomp.tlc.installer'
 VERSION = '0.1.0'
-BUILD_NUMBER = '3'
+BUILD_NUMBER = '4'
 MAP_FILES = ('entries.tsv', 'metadata.txt', 'noreturn.tsv', 'spans.tsv', 'tables.tsv')
 # Positive list. Never package a local mod, save, language bank, Finder
 # metadata or an arbitrary file dropped beside the native sources.
@@ -64,7 +65,7 @@ EXECUTABLE = 'FableInstaller'
 def interface_hash(root):
     digest = hashlib.sha256()
     sources = [*INSTALLER_SOURCES, ICON_SOURCE, WOODLAND, 'tools/package_installer.py',
-               'tools/build_game.py', 'tools/build_renderer.py', 'tools/verify_steam.py']
+               'tools/apfs.py', 'tools/build_game.py', 'tools/build_renderer.py', 'tools/verify_steam.py']
     sources.extend(sorted(p.relative_to(root).as_posix() for p in (root / 'patches').rglob('*.patch')))
     for name in sources:
         path = root / name
@@ -179,16 +180,16 @@ def package(toolkit, destination):
         for name in ('dependencies', 'extractors.json', 'licenses', 'python', 'sources'):
             source = prepared.parent / name if name == 'dependencies' else original / 'Resources' / name
             if source.is_dir():
-                shutil.copytree(source, resources / name, symlinks=True, ignore=ignore)
+                shutil.copytree(source, resources / name, symlinks=True, ignore=ignore, copy_function=copy2_fresh)
             else:
                 shutil.copyfile(source, resources / name)
         prepare_license_permissions(resources / 'licenses')
         kit = resources / 'kit'
-        shutil.copytree(prepared, kit, symlinks=True,
+        shutil.copytree(prepared, kit, symlinks=True, copy_function=copy2_fresh,
                         ignore=lambda path, names: set(ignore(path, names)) | {'games'})
         games = kit / 'games'
         games.mkdir()
-        shutil.copytree(prepared / 'games/stub', games / 'stub', ignore=ignore)
+        shutil.copytree(prepared / 'games/stub', games / 'stub', ignore=ignore, copy_function=copy2_fresh)
         public_file(ROOT / 'tools/verify_steam.py', kit / 'tools/verify_steam.py')
         copy_profile(games / 'fable-tlc')
         for item in ('LICENSE', 'THIRD_PARTY.md', 'LICENSES/recomp-toolkit/LICENSE',

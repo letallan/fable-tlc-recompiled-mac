@@ -107,8 +107,8 @@ The release script never pushes a repository, tags a commit or uploads a file. I
 ```sh
 python3 tools/release.py --source-only --output build/source-check
 python3 tools/release.py --steam "Fable The Lost Chapters"
-python3 tools/release.py --verify dist/github/v0.1.0-preview.3 --steam "Fable The Lost Chapters"
-(cd dist/github/v0.1.0-preview.3/assets && shasum -a 256 -c SHA256SUMS)
+python3 tools/release.py --verify dist/github/v0.1.0-preview.4 --steam "Fable The Lost Chapters"
+(cd dist/github/v0.1.0-preview.4/assets && shasum -a 256 -c SHA256SUMS)
 ```
 
 Use a new empty destination name for a second export. For verification, use the same release inputs. Only the generated `repository/` directory is intended for a fresh public repository. Attach the files in `assets/` to a release and use `RELEASE_NOTES.md` for the description. Review author and email settings before making a public commit. Keep private repository history separate.
