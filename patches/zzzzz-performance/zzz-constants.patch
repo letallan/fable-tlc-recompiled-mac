@@ -1,0 +1,91 @@
+--- a/dx/d3d9.cpp
++++ b/dx/d3d9.cpp
+@@ -6527,11 +6527,13 @@
+         com_ret(c, D3DERR_INVALIDCALL);
+         return;
+     }
+-    std::vector<float> values(count * 4);
++    // Range checked above. A bounded local copy accepts unaligned guest
++    // addresses and keeps the original bits without a heap allocation.
++    std::array<float, 256 * 4> values;
+     memcpy(values.data(), gm_ptr(data), count * 16);
+     com_ret(c, bridge_result(
+                    c, dev->d3d9_device->set_shader_constants_f(
+-                          false, start, rust::Slice<const float>(values.data(), values.size()))));
++                          false, start, rust::Slice<const float>(values.data(), count * 4))));
+ }
+ void Dev_SetPixelShaderConstantF(X86 *c) {
+     ComObj *dev = this_device9(c);
+@@ -6553,11 +6555,13 @@
+         com_ret(c, D3D_OK9);
+         return;
+     }
+-    std::vector<float> values(count * 4);
++    // Range checked above. A bounded local copy accepts unaligned guest
++    // addresses and keeps the original bits without a heap allocation.
++    std::array<float, D3D9_PIXEL_SHADER_FLOAT_CONSTANTS * 4> values;
+     memcpy(values.data(), gm_ptr(data), count * 16);
+     com_ret(c, bridge_result(
+                    c, dev->d3d9_device->set_shader_constants_f(
+-                          true, start, rust::Slice<const float>(values.data(), values.size()))));
++                          true, start, rust::Slice<const float>(values.data(), count * 4))));
+ }
+
+ // The DLL's one export. Not a COM method: the guest calls it directly.
+@@ -7142,11 +7146,11 @@
+         return;
+     }
+     if (set) {
+-        std::vector<int32_t> values(count * 4);
++        std::array<int32_t, 16 * 4> values;
+         memcpy(values.data(), gm_ptr(data), count * 16);
+         com_ret(c, bridge_result(c, dev->d3d9_device->set_shader_constants_i(
+                                         pixel, start,
+-                                        rust::Slice<const int32_t>(values.data(), values.size()))));
++                                        rust::Slice<const int32_t>(values.data(), count * 4))));
+         return;
+     }
+     recomp::d3d::ValuesResult result = dev->d3d9_device->shader_constants_i(pixel, start, count);
+@@ -7175,13 +7179,13 @@
+         return;
+     }
+     if (set) {
+-        std::vector<uint32_t> values(count);
++        std::array<uint32_t, 16> values;
+         for (uint32_t i = 0; i < count; ++i)
+             values[i] = rd32(data + i * 4);
+         com_ret(c,
+                 bridge_result(c, dev->d3d9_device->set_shader_constants_b(
+                                      pixel, start,
+-                                     rust::Slice<const uint32_t>(values.data(), values.size()))));
++                                     rust::Slice<const uint32_t>(values.data(), count))));
+         return;
+     }
+     recomp::d3d::ValuesResult result = dev->d3d9_device->shader_constants_b(pixel, start, count);
+--- a/dx/tests/d3d9_guest_tests.cpp
++++ b/dx/tests/d3d9_guest_tests.cpp
+@@ -407,6 +407,24 @@
+     uint32_t device = device_fixture(factory);
+     if (!device)
+         return 1;
++    {
++        const uint32_t src = sc(0x901), dst = sc(0x941);
++        for (unsigned i = 0; i < 8; ++i)
++            wr32(src + 4*i, i == 0 ? 0x7fc00abcu : 0x80000000u + i);
++        for (unsigned method : {94u, 109u}) {
++            const unsigned last = method == 94 ? 256 : 224;
++            check(!call_method(device, method, {last-2, src, 2}) &&
++                  !call_method(device, method+1, {last-2, dst, 2}) &&
++                  !memcmp(gm_ptr(src), gm_ptr(dst), 32), "unaligned float constants preserve bits");
++            check(call_method(device, method, {last-1, src, 2}) != 0 &&
++                  !call_method(device, method, {last, 0, 0}), "float constant register limits");
++        }
++        check(!call_method(device, 96, {14, src, 2}) && !call_method(device, 97, {14, dst, 2}) &&
++              !memcmp(gm_ptr(src), gm_ptr(dst), 32), "unaligned integer constants preserve bits");
++        wr32(src, 1); wr32(src + 4, 0);
++        check(!call_method(device, 113, {14, src, 2}) && !call_method(device, 114, {14, dst, 2}) &&
++              rd32(dst) == 1 && rd32(dst+4) == 0, "boolean constants at the last two registers");
++    }
+     if (getenv("FABLE_TEST_SHORT2")) {
+         test_signed_short2(device);
+         printf("D3D9 signed short inputs: %d checks, %d failures\n", g_checks, g_failures);

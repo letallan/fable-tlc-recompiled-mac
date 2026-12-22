@@ -1,0 +1,14 @@
+--- a/runtime/call_trace.cpp
++++ b/runtime/call_trace.cpp
+@@ -271,9 +271,9 @@
+     char d[640];
+     format_dumps(st, dumps, valid, d, sizeof d);
+     fprintf(stderr,
+-            "[trace-call] %s 0x%08x call#%llu entry ret=0x%08x ecx=0x%08x edx=0x%08x "
++            "[trace-call] %s 0x%08x call#%llu entry esp=0x%08x ret=0x%08x ecx=0x%08x edx=0x%08x "
+             "args=[0x%08x 0x%08x 0x%08x 0x%08x] dumps=%s\n",
+-            st->label, st->addr, (unsigned long long)st->calls, caller, c->r[R_ECX], c->r[R_EDX],
++            st->label, st->addr, (unsigned long long)st->calls, c->r[R_ESP], caller, c->r[R_ECX], c->r[R_EDX],
+             args[0], args[1], args[2], args[3], d);
+ }
+ 

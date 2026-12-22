@@ -1,0 +1,499 @@
+--- a/graphics/d3d8-wgpu/src/d3d9.rs
++++ b/graphics/d3d8-wgpu/src/d3d9.rs
+@@ -33,7 +33,7 @@
+ pub mod draw;
+ pub mod format;
+ pub mod gpu;
+-mod present;
++pub(crate) mod present;
+ pub mod query;
+ pub mod resource;
+ pub mod shader;
+--- a/graphics/d3d8-wgpu/src/host_gpu/render.rs
++++ b/graphics/d3d8-wgpu/src/host_gpu/render.rs
+@@ -823,6 +823,7 @@
+         draw: &CompositionDraw,
+     ) -> Option<wgpu::TextureView> {
+         use wgpu::hal::api::Metal;
++        crate::d3d9::present::interpolation::set_target(draw.rect.w, draw.rect.h);
+         let &(limit, encode) = SPATIAL.get()?;
+         if draw.blend != 0 || draw.uv.x != 0. || draw.uv.y != 0. ||
+            draw.uv.w != 1. || draw.uv.h != 1. || source.sample_count() != 1 ||
+--- a/graphics/d3d8-wgpu/src/backend/native_present.rs
++++ b/graphics/d3d8-wgpu/src/backend/native_present.rs
+@@ -24,6 +24,7 @@
+ }
+ pub(crate) struct NativeReadiness {
+     generated: std::sync::OnceLock<wgpu::Texture>,
++    scaled: std::sync::OnceLock<wgpu::Texture>,
+     slot: Arc<NativeSlot>,
+     state: AtomicU32,
+     loss: Option<PhysicalLoss>,
+@@ -45,6 +46,7 @@
+     slot.busy.store(1, Ordering::Release);
+     Arc::new(NativeReadiness {
+         generated: std::sync::OnceLock::new(),
++        scaled: std::sync::OnceLock::new(),
+         slot,
+         state: AtomicU32::new(0),
+         loss,
+@@ -52,7 +54,7 @@
+ }
+ struct NativeInterpolation {
+     commands: wgpu::CommandBuffer,
+-    initialize: Option<wgpu::TextureView>,
++    initialize: [Option<wgpu::TextureView>; 2],
+ }
+ pub(crate) struct NativeSubmission {
+     interpolation: Option<NativeInterpolation>,
+@@ -85,7 +87,22 @@
+         }
+         self.interpolation = Some(NativeInterpolation {
+             commands,
+-            initialize: fresh.then(|| texture.create_view(&Default::default())),
++            initialize: [fresh.then(|| texture.create_view(&Default::default())), None],
++        });
++    }
++    #[cfg(target_os = "macos")]
++    pub(crate) fn temporal(&mut self, commands: wgpu::CommandBuffer, scaled: &wgpu::Texture,
++        fresh: bool, middle: Option<&wgpu::Texture>, fresh_middle: bool, generated: bool) {
++        let _ = self.readiness.scaled.set(scaled.clone());
++        if let Some(texture) = middle.filter(|_| generated) {
++            let _ = self.readiness.generated.set(texture.clone());
++        }
++        self.interpolation = Some(NativeInterpolation {
++            commands,
++            initialize: [
++                fresh.then(|| scaled.create_view(&Default::default())),
++                middle.filter(|_| fresh_middle).map(|t| t.create_view(&Default::default())),
++            ],
+         });
+     }
+     pub(crate) fn submit(mut self, queue: &wgpu::Queue) {
+@@ -147,7 +164,7 @@
+         if lease.intermediate {
+             lease.readiness.generated.get()?.clone()
+         } else {
+-            lease.readiness.slot.texture.clone()
++            lease.readiness.scaled.get().unwrap_or(&lease.readiness.slot.texture).clone()
+         },
+     ))
+ }
+@@ -262,7 +279,7 @@
+             },
+         );
+     }
+-    if let Some(view) = post.as_ref().and_then(|job| job.initialize.as_ref()) {
++    for view in post.iter().flat_map(|job| job.initialize.iter().flatten()) {
+         // Establish initialized contents in wgpu's tracker before foreign writes.
+         drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+             label: Some("initialize frame interpolation"),
+--- a/host/present_thread.cpp
++++ b/host/present_thread.cpp
+@@ -1445,8 +1445,16 @@
+     if (!s || s->fake || !s->device || !pending || !pending->source || pending->w <= 0 ||
+         pending->h <= 0)
+         return false;
+-    const auto format = s->device->describe(pending->source).format;
+-    s->acquire(pending->w, pending->h, 0, 0);
++    const auto source = s->device->describe(pending->source);
++    if (source.width <= 0 || source.height <= 0)
++        return false;
++    const auto format = source.format;
++    // Keep game coordinates and presentation telemetry in guest pixels.
++    // The MetalFX result, including any midpoint, has its own source extent.
++    const int guest_w = pending->w, guest_h = pending->h;
++    s->acquire(guest_w, guest_h, 0, 0);
++    pending->w = source.width;
++    pending->h = source.height;
+     std::lock_guard lock(s->mutex);
+     if (s->stop || !s->writing || !s->writing->target)
+         return false;
+@@ -1472,8 +1480,8 @@
+         target.pixels_format = format;
+     }
+     pending->destination = target.pixels;
+-    s->guest_w = pending->w;
+-    s->guest_h = pending->h;
++    s->guest_w = guest_w;
++    s->guest_h = guest_h;
+     s->writing->viewport = false;
+     s->writing->staged_pixels = true;
+     s->writing->pending_native = pending;
+--- a/graphics/d3d8-wgpu/src/d3d9/shader.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/shader.rs
+@@ -56,7 +56,52 @@
+     pub usage_index: u8,
+ }
+
++/// Steam Fable VS 1.1 uses three matching DP4s with c5, c6 and c8 for
++/// clip x/y/w, either directly into oPos or through a temporary. Never
++/// shift the projection of a screen-space sprite, copy, HUD or movie.
++fn fable_projects(code: &[u32]) -> bool {
++    if code.first() != Some(&0xfffe0101) {
++        return false;
++    }
++    let mut ops = code.windows(4);
++    while let Some(row) = ops.next() {
++        if row[0] != 9 || row[3] != 0xa0e40005 || row[1] & 0x000f0000 != 0x10000 {
++            continue;
++        }
++        let register = row[1] & 0xfff0ffff;
++        if register != 0xc0000000 && register & 0xffff0000 != 0x80000000 {
++            continue;
++        }
++        let mut tail = ops.clone();
++        let has_y = tail.any(|op| op == [9, register | 0x20000, row[2], 0xa0e40006]);
++        let has_w = tail.any(|op| op == [9, register | 0x80000, row[2], 0xa0e40008]);
++        if has_y && has_w && (register == 0xc0000000 ||
++            tail.any(|op| op[..3] == [1, 0xc00f0000, register | 0xe40000])) {
++            return true;
++        }
++    }
++    false
++}
++
++#[test]
++fn fable_projection_only_for_clip_positions() {
++    for dest in [0xc0000000, 0x80000002] {
++        let mut vs = vec![0xfffe0101];
++        for i in 0..4 {
++            vs.extend([9, dest | (0x10000 << i), 0x80e40003, 0xa0e40005 + i]);
++        }
++        vs.push(0xffff);
++        assert_eq!(fable_projects(&vs), dest == 0xc0000000);
++        vs.pop();
++        vs.extend([1, 0xc00f0000, dest | 0xe40000, 0xffff]);
++        assert!(fable_projects(&vs));
++        vs[15] += 1;
++        assert!(!fable_projects(&vs));
++    }
++}
++
+ pub struct ShaderRecord {
++    pub(crate) fable_projects: bool,
+     pub pixel: bool,
+     pub code: Arc<[u32]>,
+     pub(crate) key: ProgramKey,
+@@ -106,6 +151,7 @@
+         self.shaders.insert(
+             handle,
+             ShaderRecord {
++                fable_projects: !pixel && fable_projects(&code),
+                 pixel,
+                 code,
+                 key,
+--- a/graphics/d3d8-wgpu/src/d3d9/draw.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw.rs
+@@ -2074,8 +2074,50 @@
+         }
+     }
+
++    /// One unjittered camera per frame. Only the copy submitted to the GPU
++    /// sees the sample offset. Guest state and camera motion stay unchanged.
++    #[derive(Copy, Clone)]
++    pub(crate) struct TemporalView {
++        pub target: wgpu::Extent3d,
++        pub input: (u32, u32),
++        pub jitter: [f32; 2],
++    }
++
++    impl TemporalView {
++        fn for_view(frame: u64, w: u32, h: u32) -> Option<Self> {
++            #[cfg(target_os = "macos")]
++            {
++                let target = super::super::present::interpolation::size(w, h)?;
++                // First sixteen entries of Halton(2, 3), centred on a pixel.
++                let n = (frame & 15) as usize;
++                const H2: [u8; 16] = [16,8,24,4,20,12,28,2,18,10,26,6,22,14,30,1];
++                const H3: [u8; 16] = [9,18,3,12,21,6,15,24,1,10,19,4,13,22,7,16];
++                Some(Self { target, input: (w,h),
++                    jitter: [f32::from(H2[n])/32. - 0.5, f32::from(H3[n])/27. - 0.5] })
++            }
++            #[cfg(not(target_os = "macos"))]
++            { let _ = (frame, w, h); None }
++        }
++
++        #[inline(never)]
++        pub(super) fn shift<'a>(&self, original: &[u8],
++            scratch: &'a mut smallvec::SmallVec<[f32; 128]>) -> &'a [u8] {
++            scratch.extend_from_slice(bytemuck::cast_slice(original));
++            // Sampling at +jitter means moving projected geometry by -jitter.
++            let x = -2. * self.jitter[0] / self.input.0 as f32;
++            let y =  2. * self.jitter[1] / self.input.1 as f32;
++            for k in 0..4 {
++                let w = scratch[32 + k];
++                scratch[20 + k] += x * w;
++                scratch[24 + k] += y * w;
++            }
++            bytemuck::cast_slice(scratch.as_slice())
++        }
++    }
++
+     #[derive(Default)]
+     pub(crate) struct Capture {
++        pub temporal: Option<TemporalView>,
+         pub depth: Option<wgpu::Texture>,
+         pub camera: [f32; 20],
+         pub family: usize,
+@@ -2115,6 +2157,7 @@
+                 vp.min_z == 0. && vp.max_z == 1. {
+                 self.frame = frame;
+                 self.family = group;
++                self.temporal = TemporalView::for_view(frame, depth.width, depth.height);
+                 self.depth = Some(depth.texture.clone());
+                 self.camera.copy_from_slice(&bank[16..36]);
+                 if group == 3 {
+@@ -3896,11 +3939,22 @@
+     {
+         flush(gpu, draw, queries)?;
+     }
++    let mut shifted;
+     let uniform_values = parameters.values(
+         if ff_key.is_some() {
+             bytemuck::cast_slice(&ff_uniforms)
+         } else {
+-            state.constants_f_bytes(false, memo.vs_count)?
++            let original = state.constants_f_bytes(false, memo.vs_count)?;
++            if let Some(view) = draw.camera.temporal
++                && original.len() >= 9 * 16 && vs.is_some_and(|s| s.fable_projects)
++                && vp.x == 0 && vp.y == 0 && view.input == (vp.width, vp.height)
++                && snapshot.depth.as_ref().is_some_and(|d| Some(&d.texture) == draw.camera.depth.as_ref())
++            {
++                shifted = smallvec::SmallVec::new();
++                view.shift(original, &mut shifted)
++            } else {
++                original
++            }
+         },
+         state.constants_f_bytes(true, memo.ps_count)?,
+     );
+--- a/graphics/d3d8-wgpu/src/d3d9/present.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/present.rs
+@@ -10,7 +10,7 @@
+ };
+
+ #[cfg(target_os = "macos")]
+-mod interpolation {
++pub(crate) mod interpolation {
+     use super::*;
+     use std::{ffi::c_void, sync::OnceLock, time::Instant};
+     type Encode = extern "C" fn(
+@@ -23,7 +23,78 @@
+         let _ = ENCODE.set(encode);
+     }
+
++    use super::super::draw::fable_camera::TemporalView;
++    use std::sync::atomic::AtomicU64;
++
++    #[repr(C)]
++    struct Inputs {
++        commands: *const c_void,
++        current: *const c_void,
++        previous: *const c_void,
++        depth: *const c_void,
++        output: *const c_void,
++        prior_output: *const c_void,
++        midpoint: *const c_void,
++        pose: *const f32,
++        prior_pose: *const f32,
++        seconds: f32,
++        jitter_x: f32,
++        jitter_y: f32,
++        prior_jitter_x: f32,
++        prior_jitter_y: f32,
++        reset: u32,
++    }
++    const _: () = assert!(std::mem::size_of::<Inputs>() == 96 &&
++        std::mem::offset_of!(Inputs, reset) == 92);
++    type Temporal = extern "C" fn(*const Inputs) -> u32;
++    static TEMPORAL: OnceLock<(u32, Temporal)> = OnceLock::new();
++    static TARGET: AtomicU64 = AtomicU64::new(0);
++
++    #[unsafe(no_mangle)]
++    extern "C" fn recomp_fable_set_temporal(limit: u32, callback: Temporal) {
++        let _ = TEMPORAL.set((limit, callback));
++    }
++
++    pub(crate) fn set_target(w: f64, h: f64) {
++        if TEMPORAL.get().is_none() { return }
++        let dimensions = u64::from(w.round() as u32) << 32 | u64::from(h.round() as u32);
++        TARGET.store(dimensions, Ordering::Relaxed);
++    }
++
++    fn extent(w: u32, h: u32, target: u64, limit: u32) -> Option<wgpu::Extent3d> {
++        let limit = match limit { 133 | 150 => limit, _ => 200 };
++        let dw = (target >> 32) as u32;
++        let dh = target as u32;
++        if w == 0 || h == 0 || dw <= w || dh <= h { return None }
++        // Uniform scale including letterboxing. Keep temporal history under
++        // the 2x per-axis maximum even on Retina displays with a large viewport.
++        let cap = f64::from(limit) / 100.;
++        let scale = cap.min(f64::from(dw)/f64::from(w)).min(f64::from(dh)/f64::from(h));
++        let width = (f64::from(w)*scale).round() as u32;
++        let height = (f64::from(h)*scale).round() as u32;
++        (width > w && height > h).then_some(wgpu::Extent3d { width, height, depth_or_array_layers: 1 })
++    }
++    pub(crate) fn size(w: u32, h: u32) -> Option<wgpu::Extent3d> {
++        extent(w,h,TARGET.load(Ordering::Relaxed), TEMPORAL.get()?.0)
++    }
++    #[test]
++    fn temporal_limits_preserve_the_scene() {
++        let full = 4112u64 << 32 | 2570;
++        for (limit, expected) in [(0, (3840,2400)), (200, (3840,2400)), (150, (2880,1800)),
++            (133, (2554,1596))] {
++            let dst = extent(1920,1200,full,limit).unwrap();
++            assert_eq!((dst.width, dst.height), expected);
++        }
++        let fit = extent(1920,1200,3000u64 << 32 | 1500,0).unwrap();
++        assert_eq!((fit.width, fit.height), (2400,1500));
++        assert!(extent(1920,1200,0,0).is_none());
++        assert!(extent(1920,1200,1920u64 << 32 | 1200,0).is_none());
++        assert!(extent(1920,1200,3840u64 << 32 | 1080,150).is_none());
++    }
++
+     struct Previous {
++        scaled: Option<wgpu::Texture>,
++        view: Option<TemporalView>,
+         color: wgpu::Texture,
+         camera: [f32; 20],
+         frame: u64,
+@@ -33,8 +104,83 @@
+     #[derive(Default)]
+     pub(super) struct History {
+         buffers: [Option<wgpu::Texture>; 3],
++        scaled: [Option<wgpu::Texture>; 3],
++        middle: [Option<wgpu::Texture>; 3],
+         previous: Option<Previous>,
+         primed: bool,
++    }
++
++    fn make_output<'a>(slot: &'a mut Option<wgpu::Texture>, device: &wgpu::Device,
++        label: &'static str, size: wgpu::Extent3d, format: wgpu::TextureFormat) -> (&'a wgpu::Texture, bool) {
++        let fresh = slot.as_ref().is_none_or(|t| t.size() != size || t.format() != format);
++        if fresh {
++            *slot = Some(device.create_texture(&wgpu::TextureDescriptor {
++                label: Some(label), size, format, mip_level_count: 1, sample_count: 1,
++                dimension: wgpu::TextureDimension::D2,
++                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING |
++                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
++                view_formats: &[],
++            }));
++        }
++        (slot.as_ref().unwrap(), fresh)
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn temporal_job(device: &wgpu::Device, scaled: &mut Option<wgpu::Texture>, middle: &mut Option<wgpu::Texture>,
++        view: TemporalView, prior: &Previous, latest: &mut Previous, depth: &wgpu::Texture,
++        seconds: f32, prime: bool, encode: Temporal, submission: &mut NativeSubmission) -> bool {
++        use crate::backend::native_present::retain_metal_texture as retain;
++        use objc2::rc::Retained;
++        use wgpu::hal::api::Metal;
++        let format = latest.color.format();
++        let (output, fresh) = make_output(scaled, device, "MetalFX temporal output", view.target, format);
++        let (mid, fresh_mid) = if ENCODE.get().is_some() {
++            let (texture, fresh) = make_output(middle, device, "MetalFX upscaled midpoint", view.target, format);
++            (Some(texture), fresh)
++        } else { (None, false) };
++        let old = prior.scaled.as_ref().filter(|t| t.size() == view.target && *t != output);
++        let reset = prime || old.is_none();
++        let jitter = prior.view.map_or([0.,0.], |v| v.jitter);
++        let mut raw = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
++            label: Some("Fable MetalFX temporal"),
++        });
++        let status = (|| {
++            // Each native reference is retained independently, outside the
++            // encoder and without nesting any of wgpu's SnatchLock guards.
++            let src = retain(&latest.color)?;
++            let previous = retain(&prior.color)?;
++            let z = retain(depth)?;
++            let dst = retain(output)?;
++            let prior_dst = old.and_then(retain);
++            let midpoint = mid.and_then(retain);
++            // SAFETY: all handles belong to this device. Native references
++            // stay live for the callback, wgpu keeps the textures in the ring.
++            unsafe {
++                raw.as_hal_mut::<Metal, _, _>(|hal| {
++                    let cmd = hal?.raw_command_buffer()?;
++                    Some(encode(&Inputs {
++                        commands: cmd as *const _ as *const c_void,
++                        current: Retained::as_ptr(&src).cast(),
++                        previous: Retained::as_ptr(&previous).cast(),
++                        depth: Retained::as_ptr(&z).cast(),
++                        output: Retained::as_ptr(&dst).cast(),
++                        prior_output: prior_dst.as_ref().map_or(std::ptr::null(), |t| Retained::as_ptr(t).cast()),
++                        midpoint: midpoint.as_ref().map_or(std::ptr::null(), |t| Retained::as_ptr(t).cast()),
++                        pose: latest.camera.as_ptr(), prior_pose: prior.camera.as_ptr(), seconds,
++                        jitter_x: view.jitter[0], jitter_y: view.jitter[1],
++                        prior_jitter_x: jitter[0], prior_jitter_y: jitter[1], reset: u32::from(reset),
++                    }))
++                })
++            }
++        })().unwrap_or(0);
++        if status == 0 {
++            if fresh { *scaled = None; }
++            if fresh_mid { *middle = None; }
++            return false;
++        }
++        latest.scaled = Some(output.clone());
++        submission.temporal(raw.finish(), output, fresh, mid, fresh_mid, status == 2);
++        true
+     }
+
+     impl History {
+@@ -46,7 +192,7 @@
+             camera: Option<super::super::draw::fable_camera::Capture>,
+             submission: &mut NativeSubmission,
+         ) {
+-            let Some(encode) = ENCODE.get().copied() else { return };
++            if ENCODE.get().is_none() && TEMPORAL.get().is_none() { return }
+             let Some(pose) = camera else {
+                 self.previous = None;
+                 self.primed = false;
+@@ -54,6 +200,7 @@
+             };
+             let now = Instant::now();
+             let previous = self.previous.replace(Previous {
++                scaled: None, view: pose.temporal,
+                 color: current.clone(), camera: pose.camera, frame: pose.frame, time: now,
+             });
+             let prime = !self.primed;
+@@ -65,6 +212,15 @@
+                 return;
+             }
+             let seconds = (now - prior.time).as_secs_f32();
++            if let Some(view) = pose.temporal && let Some(&(_, encode)) = TEMPORAL.get() &&
++                view.target.width <= device.limits().max_texture_dimension_2d &&
++                view.target.height <= device.limits().max_texture_dimension_2d {
++                let latest = self.previous.as_mut().unwrap();
++                self.primed = temporal_job(device, &mut self.scaled[slot], &mut self.middle[slot], view, &prior, latest, &depth,
++                    seconds, prime, encode, submission);
++                return;
++            }
++            let Some(encode) = ENCODE.get().copied() else { return };
+             let output = &mut self.buffers[slot];
+             let fresh = output.is_none();
+             let target = output.get_or_insert_with(|| device.create_texture(&wgpu::TextureDescriptor {
+@@ -73,7 +229,9 @@
+                 mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+                 format: current.format(),
+                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT |
+-                    wgpu::TextureUsages::COPY_SRC,
++                    wgpu::TextureUsages::COPY_SRC | if current.format() == wgpu::TextureFormat::Rgba8Unorm {
++                        wgpu::TextureUsages::STORAGE_BINDING
++                    } else { wgpu::TextureUsages::empty() },
+                 view_formats: &[],
+             }));
+             // The ring only reuses slots after BOTH leases have been retired.
+--- a/host/Info.plist.in
++++ b/host/Info.plist.in
+@@ -23,7 +23,7 @@
+     <key>LSApplicationCategoryType</key>
+     <string>public.app-category.role-playing-games</string>
+     <key>FableMetalFXVersion</key>
+-    <integer>2</integer>
++    <integer>3</integer>
+     <key>LSSupportsGameMode</key>
+     <true/>
+     <key>NSHighResolutionCapable</key>

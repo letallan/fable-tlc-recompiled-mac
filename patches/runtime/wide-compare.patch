@@ -1,0 +1,34 @@
+--- a/runtime/kernel32_wide.cpp
++++ b/runtime/kernel32_wide.cpp
+@@ -771,6 +771,23 @@
+     heap_free(tmp);
+     set_eax(c, 1);
+ }
++void k_lstrcmpW(X86 *c) {
++    uint32_t first = arg(c, 0), second = arg(c, 1);
++    if (!first || !second) {
++        set_eax(c, (first != 0) - (second != 0));
++        return;
++    }
++    for (;;) {
++        uint16_t a = gm_valid(first, 2) ? rd16(first) : 0;
++        uint16_t b = gm_valid(second, 2) ? rd16(second) : 0;
++        if (a != b || !a) {
++            set_eax(c, (a > b) - (a < b));
++            return;
++        }
++        first += 2;
++        second += 2;
++    }
++}
+ void k_EnumSystemLocalesW(X86 *c) {
+     enumerate_text(c, "00000409");
+ }
+@@ -1173,6 +1190,7 @@
+ 
+     {"KERNEL32.dll", "GetThreadLocale", 0, k_GetThreadLocale},
+     {"KERNEL32.dll", "SetThreadLocale", 1, k_SetThreadLocale},
++    {"KERNEL32.dll", "lstrcmpW", 2, k_lstrcmpW},
+     {"KERNEL32.dll", "EnumSystemLocalesW", 2, k_EnumSystemLocalesW},
+     {"KERNEL32.dll", "EnumCalendarInfoW", 4, k_EnumCalendarInfoW},
+     {"KERNEL32.dll", "GetCPInfoExW", 3, k_GetCPInfoExW},

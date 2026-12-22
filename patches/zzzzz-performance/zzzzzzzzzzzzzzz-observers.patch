@@ -1,0 +1,131 @@
+--- a/runtime/call_trace.cpp
++++ b/runtime/call_trace.cpp
+@@ -339,6 +339,27 @@
+ }
+
+ // The const and non-const player accessors both resolve a weak CThing handle.
++// A pacing run can observe the original entries without installing global
++// call hooks. The flags are fixed by trace initialization before guest entry.
++bool observe_ticks, observe_heroes, observe_actions;
++template <class Invoke>
++void observe_package(X86 *c, Invoke invoke) {
++    const uint32_t package = read_stack(c->r[R_ESP], 4);
++    const int32_t tick = package && gm_valid(package, 4) ? int32_t(rd32(package)) : -1;
++    const int32_t rate = gm_valid(0x01375550, 4) ? int32_t(rd32(0x01375550)) : 0;
++    const double start = os_monotonic_ns() * 1e-9;
++#if defined(__APPLE__)
++    const auto cpu_start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++#endif
++    invoke();
++#if defined(__APPLE__)
++    const double cpu_ms = (clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpu_start) * 1e-6;
++#else
++    const double cpu_ms = -1;
++#endif
++    fable_pacing::simulation_tick(start, cpu_ms, tick, rate);
++}
++
+ // Sample only a live pointer returned by the original guest call. In this Steam
+ // image EntityTeleportToHeroPosition -> 004c73d0 returns &physics->position.
+ void trace_hero(uint32_t hero) {
+@@ -429,21 +450,10 @@
+         return;
+     }
+     if (st->simulation) {
+-        const uint32_t package = read_stack(c->r[R_ESP], 4);
+-        const int32_t tick = package && gm_valid(package, 4) ? int32_t(rd32(package)) : -1;
+-        const int32_t rate = gm_valid(0x01375550, 4) ? int32_t(rd32(0x01375550)) : 0;
+-        const double start = os_monotonic_ns() * 1e-9;
+-#if defined(__APPLE__)
+-        const auto cpu_start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+-#endif
+-        if (st->next) st->next(c, st->index);
+-        else recomp_base_ptrs[st->index](c);
+-#if defined(__APPLE__)
+-        const double cpu_ms = (clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpu_start) * 1e-6;
+-#else
+-        const double cpu_ms = -1;
+-#endif
+-        fable_pacing::simulation_tick(start, cpu_ms, tick, rate);
++        observe_package(c, [&] {
++            if (st->next) st->next(c, st->index);
++            else recomp_base_ptrs[st->index](c);
++        });
+         return;
+     }
+     const uint32_t esp = c->r[R_ESP];
+@@ -704,6 +714,23 @@
+
+ } // namespace
+
++// These are called by the profile's stable entry overrides. The generated
++// raw body is always executed once, also when the observer is disabled.
++extern "C" void fable_qa_package(X86 *c, void (*body)(X86 *)) {
++    if (observe_ticks) observe_package(c, [&] { body(c); });
++    else body(c);
++}
++extern "C" void fable_qa_player(X86 *c, void (*body)(X86 *)) {
++    body(c);
++    if (observe_heroes) trace_hero(c->r[R_EAX]);
++}
++extern "C" void fable_qa_action(X86 *c, void (*body)(X86 *), uint32_t pc) {
++    if (observe_actions)
++        fprintf(stderr, "[battle] %.9f,%08x,%08x\n",
++                os_monotonic_ns() * 1e-9, pc, c->r[R_ECX]);
++    body(c);
++}
++
+ extern "C" void recomp_trace_calls_init(void) {
+     if (g_installed)
+         return;
+@@ -732,7 +759,17 @@
+             g_period_ns = (uint64_t)(seconds * 1e9);
+     }
+
+-    if (pace) {
++    const char *observer = getenv("FABLE_BENCHMARK_OBSERVERS");
++    const char *battle = getenv("FABLE_TRACE_BATTLE");
++    const bool native = pace && observer && !strcmp(observer, "1");
++    if (native) {
++        observe_ticks = true;
++        observe_heroes = trace_player;
++        observe_actions = battle && !strcmp(battle, "1");
++        fprintf(stderr, "[fable-observers] package=1 hero=%d battle=%d\n",
++                int(observe_heroes), int(observe_actions));
++    }
++    if (pace && !native) {
+         // Steam 41dc9109...: UpdateFromEventPackageSet calls this once per
+         // accepted server tick. The original timing calculation reads its rate at 0x01375550.
+         arm(nullptr, 0x00416670, "CMainGameComponent::ProcessEventPackage", nullptr, 0);
+@@ -760,8 +797,7 @@
+         arm(nullptr, 0x00b4f8e0u, "Fable shadow map allocation", nullptr, 0);
+         if (g_trace_count > slot) g_traces[slot].shadow_resolution = true;
+     }
+-    const char *battle = getenv("FABLE_TRACE_BATTLE");
+-    if (pace && battle && !strcmp(battle, "1")) {
++    if (pace && !native && battle && !strcmp(battle, "1")) {
+         // Twinblade action entries, including the three BK_STUCK cycles.
+         for (uint32_t addr : {0x008c7f00u, 0x008c8380u, 0x008c87a0u}) {
+             const uint32_t slot = g_trace_count;
+@@ -769,7 +805,7 @@
+             if (g_trace_count > slot) g_traces[slot].trace_action = true;
+         }
+     }
+-    if (trace_player) {
++    if (trace_player && !native) {
+         for (uint32_t addr : {0x00487dc0u, 0x00487dd0u}) {
+             const uint32_t slot = g_trace_count;
+             arm(nullptr, addr, "Player hero lookup", nullptr, 0);
+@@ -777,8 +813,10 @@
+         }
+     }
+     if (spec && *spec) parse(spec);
+-    if (!g_trace_count)
+-        return;
++    if (!g_trace_count) {
++        if (native) g_installed = 1;
++        return;
++    }
+
+     g_installed = 1;
+     g_last_summary_ns = os_monotonic_ns();

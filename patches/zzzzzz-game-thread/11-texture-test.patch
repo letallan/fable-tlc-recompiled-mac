@@ -1,0 +1,35 @@
+--- a/dx/tests/d3d9_guest_tests.cpp
++++ b/dx/tests/d3d9_guest_tests.cpp
+@@ -113,6 +113,8 @@
+     return rd32(sc(0x3c0));
+ }
+
++extern "C" const uint32_t *fable_cached_surface0(uint32_t texture, uint32_t trampoline);
++
+ static void test_sdk25(uint32_t device) {
+     auto sdk = [](const char *name) { return tramp("d3dx9_25.dll", name); };
+     uint32_t out = sc(0x600), rect = sc(0x610), box = sc(0x640), pixels = sc(0x700), lock = sc(0x680);
+@@ -125,6 +127,8 @@
+     if (!texture) return;
+     {
+         const uint32_t desc = sc(0x760);
++        const uint32_t target = rd32(rd32(texture) + 0x44);
++        check(!fable_cached_surface0(texture, target), "no level-zero descriptor on a cold texture");
+         check(call_method(texture, 13) == 2 && call_method(texture, 13) == 2,
+               "level count survives a cache hit");
+         for (uint32_t level : {0u, 1u, 1u, 0u}) {
+@@ -135,6 +139,14 @@
+                   rd32(desc + 24) == (2u >> level) && rd32(desc + 28) == (2u >> level),
+                   "GetLevelDesc fills all 32 bytes across mip changes");
+         }
++        const auto *fields = fable_cached_surface0(texture, target);
++        check(fields && memcmp(fields, gm_ptr(desc), 32) == 0,
++              "native level-zero calculation reads the same descriptor as GetLevelDesc");
++        check(!fable_cached_surface0(texture, target + 16) &&
++              !fable_cached_surface0(device, target) &&
++              !fable_cached_surface0(0, target) &&
++              !fable_cached_surface0(GUEST_SIZE - 4, target),
++              "a different method, object or invalid guest pointer cannot reuse the descriptor");
+         check(call_method(texture, 17, {0, 0}) != 0, "cached mip still rejects a null address");
+         check(call_method(texture, 17, {1, GUEST_SIZE - 16}) != 0,
+               "cached mip still rejects a short destination");

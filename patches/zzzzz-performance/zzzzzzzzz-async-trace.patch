@@ -1,0 +1,260 @@
+--- /dev/null
++++ b/host/gpu/fable_trace_queue.h
+@@ -0,0 +1,100 @@
++#pragma once
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <thread>
++#include <type_traits>
++
++// QA only. A disk write must never block Present, a simulation tick or a
++// Metal completion handler. Reserve a slot, copy the POD and publish it.
++// Only the worker touches stdio, even when the filesystem stops responding.
++namespace fable_qa {
++template<class T, size_t Capacity> class TraceQueue {
++    static_assert(Capacity && (Capacity & (Capacity - 1)) == 0);
++    static_assert(std::is_trivially_copyable_v<T>);
++    static_assert(std::atomic<uint64_t>::is_always_lock_free);
++    static constexpr uint64_t closed = uint64_t(1) << 63;
++    struct Slot {
++        std::atomic<bool> ready{false};
++        T record{};
++    };
++    FILE *stream;
++    const char *name;
++    bool (*emit)(FILE *, const T &);
++    alignas(128) std::atomic<uint64_t> reserved{0};
++    alignas(128) std::atomic<uint64_t> drained{0};
++    std::atomic<uint64_t> lost{0};
++    alignas(128) Slot slots[Capacity];
++    bool good = true;
++    std::thread writer;
++
++    void run() {
++        uint64_t done = 0;
++        for (;;) {
++            const uint64_t end = reserved.load(std::memory_order_acquire);
++            const uint64_t limit = end & ~closed;
++            const auto prior = done;
++            while (done != limit) {
++                Slot &slot = slots[done & (Capacity - 1)];
++                if (!slot.ready.load(std::memory_order_acquire))
++                    break;
++                if (good && !emit(stream, slot.record))
++                    good = false;
++                slot.ready.store(false, std::memory_order_relaxed);
++                ++done;
++                if ((done & 255) == 0)
++                    drained.store(done, std::memory_order_release);
++            }
++            if (prior != done) {
++                drained.store(done, std::memory_order_release);
++                if (std::fflush(stream) || std::ferror(stream))
++                    good = false;
++            }
++            if ((end & closed) && done == limit)
++                break;
++            // Do not notify a condition variable from a display callback.
++            std::this_thread::sleep_for(std::chrono::milliseconds(80));
++        }
++    }
++
++public:
++    TraceQueue(FILE *out, const char *label, bool (*output)(FILE *, const T &))
++        : stream(out), name(label), emit(output), writer([this] { run(); }) {}
++
++    bool push(const T &record) noexcept {
++        uint64_t pos = reserved.load(std::memory_order_relaxed);
++        for (;;) {
++            if (pos & closed) return false;
++            const auto head = drained.load(std::memory_order_acquire);
++            if (pos < head) {
++                pos = reserved.load(std::memory_order_relaxed);
++                continue;
++            }
++            if (pos - head >= Capacity) {
++                lost.fetch_add(1, std::memory_order_relaxed);
++                return false;
++            }
++            if (reserved.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed))
++                break;
++        }
++        Slot &slot = slots[pos & (Capacity - 1)];
++        slot.record = record;
++        slot.ready.store(true, std::memory_order_release);
++        return true;
++    }
++
++    // Process-lifetime storage stays valid for late Metal callbacks. Close
++    // reservations atomically before asking the writer to drain all slots.
++    bool finish() {
++        reserved.fetch_or(closed, std::memory_order_acq_rel);
++        writer.join();
++        const auto count = lost.load(std::memory_order_relaxed);
++        if (std::fclose(stream)) good = false;
++        if (count || !good)
++            std::fprintf(stderr, "[fable-qa] invalid trace %s lost=%llu io_error=%d\n",
++                         name, static_cast<unsigned long long>(count), !good);
++        return good && !count;
++    }
++};
++} // namespace fable_qa
+--- a/host/gpu/fable_pacing.h
++++ b/host/gpu/fable_pacing.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include "fable_trace_queue.h"
+ #include <cerrno>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -15,8 +16,33 @@
+     const char *source = "unattributed";
+ };
+ inline thread_local Frame current;
+-inline FILE *trace() {
+-    static FILE *file = []() -> FILE * {
++struct Row {
++    Frame frame;
++    double time = 0, cpu_ms = 0;
++    int32_t tick = 0, rate = 0;
++    int width = 0, height = 0;
++    bool simulation = false, presented = false, sync = false;
++    char device[128]{};
++};
++inline bool emit(FILE *out, const Row &row) {
++    if (row.simulation)
++        return std::fprintf(out, "simulation,%.9f,,,,,,,,,%.6f,%d,%d,,,fable-tlc\n",
++                            row.time, row.cpu_ms, row.tick, row.rate) > 0;
++    const auto &f = row.frame;
++    if (std::fprintf(out, "%s,%.9f,%llu,%llu,%d,%.9f,%d,%d,%d,\"",
++                     row.presented ? "present" : "undisplayed", row.time,
++                     (unsigned long long)f.id, (unsigned long long)f.epoch,
++                     int(f.repeat), f.sealed, row.width, row.height, int(row.sync)) < 0)
++        return false;
++    for (const char *p = row.device; *p; ++p) {
++        if (*p == '"') std::fputc('"', out);
++        std::fputc(*p, out);
++    }
++    return std::fprintf(out, "\",,,,%d,%d,%s\n", f.render_w, f.render_h, f.source) > 0;
++}
++using Queue = fable_qa::TraceQueue<Row, 4096>;
++inline Queue *trace() {
++    static Queue *file = []() -> Queue * {
+         const char *path = std::getenv("FABLE_PACING_TRACE");
+         if (!path || !*path) return nullptr;
+         FILE *out = std::fopen(path, "wx");
+@@ -26,21 +52,21 @@
+         }
+         std::fputs("event,time_s,frame_id,epoch,repeat,sealed_s,width,height,vsync,gpu,work_ms,tick,tick_hz,render_w,render_h,source\n", out);
+         std::fflush(out);
+-        return out;
++        Queue *queue = new Queue(out, "present.csv", emit);
++        if (std::atexit([] { trace()->finish(); }) != 0) std::abort();
++        return queue;
+     }();
+     return file;
+ }
+-// POSIX stdio serializes each call across the guest and the drawable callback threads.
+-// Flush periodically so a crash only loses the most recent partial batch.
+-inline void flush_periodically(FILE *out) {
+-    static thread_local unsigned rows = 0;
+-    if (++rows % 60 == 0) std::fflush(out);
+-}
+ inline void simulation_tick(double start, double cpu_ms, int32_t tick, int32_t rate) {
+-    FILE *out = trace();
++    auto *out = trace();
+     if (!out) return;
+-    std::fprintf(out, "simulation,%.9f,,,,,,,,,%.6f,%d,%d,,,fable-tlc\n",
+-                 start, cpu_ms, tick, rate);
+-    flush_periodically(out);
++    Row row;
++    row.simulation = true;
++    row.time = start;
++    row.cpu_ms = cpu_ms;
++    row.tick = tick;
++    row.rate = rate;
++    out->push(row);
+ }
+ }
+--- a/host/gpu/fable_pacing_layer.h
++++ b/host/gpu/fable_pacing_layer.h
+@@ -40,18 +40,23 @@
+     }
+     const NSInteger width = drawable.texture.width, height = drawable.texture.height;
+     const BOOL sync = drawable.layer.displaySyncEnabled;
+-    NSString *deviceName = drawable.texture.device.name;
++    fable_pacing::Row info;
++    info.frame = frame;
++    info.width = int(width);
++    info.height = int(height);
++    info.sync = sync;
++    const char *device = drawable.texture.device.name.UTF8String;
++    if (device) {
++        const auto n = strnlen(device, sizeof(info.device) - 1);
++        std::memcpy(info.device, device, n);
++    }
+     [drawable addPresentedHandler:^(id<MTLDrawable> displayed) {
+-        FILE *out = fable_pacing::trace();
+-        // dropped drawables report 0. Keep them distinguishable from physical presents.
++        // Zero timestamps describe a drawable that was never displayed.
+         const double time = displayed.presentedTime;
+-        const double timestamp = time > 0 ? time : CACurrentMediaTime();
+-        std::fprintf(out, "%s,%.9f,%llu,%llu,%d,%.9f,%ld,%ld,%d,\"%s\",,,,%d,%d,%s\n",
+-                     time > 0 ? "present" : "undisplayed", timestamp, (unsigned long long)frame.id,
+-                     (unsigned long long)frame.epoch, int(frame.repeat), frame.sealed,
+-                     (long)width, (long)height, int(sync), deviceName.UTF8String,
+-                     frame.render_w, frame.render_h, frame.source);
+-        fable_pacing::flush_periodically(out);
++        auto row = info;
++        row.presented = time > 0;
++        row.time = row.presented ? time : CACurrentMediaTime();
++        fable_pacing::trace()->push(row);
+     }];
+ }
+
+--- a/host/gpu/fable_spikes.h
++++ b/host/gpu/fable_spikes.h
+@@ -1,6 +1,7 @@
+ // Optional frame timeline for the Mac port. All times use the same uptime
+ // domain as CACurrentMediaTime and CAMetalDrawable.presentedTime.
+ #pragma once
++#include "fable_trace_queue.h"
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -16,8 +17,9 @@
+     uint64_t event, thread, frame, start, end, a, b, c;
+ };
+ static_assert(sizeof(Record) == 64);
+-inline FILE *trace() {
+-    static FILE *file = []() -> FILE * {
++using Queue = fable_qa::TraceQueue<Record, 65536>;
++inline Queue *trace() {
++    static Queue *file = []() -> Queue * {
+         const char *path = std::getenv("FABLE_SPIKE_TRACE");
+         if (!path || !*path) return nullptr;
+         FILE *out = std::fopen(path, "wbx");
+@@ -28,7 +30,11 @@
+         // Keep I/O out of individual frames. No strings formatted in the game loop.
+         std::setvbuf(out, nullptr, _IOFBF, 256 * 1024);
+         std::fwrite("FSPIKE01", 1, 8, out);
+-        return out;
++        auto *queue = new Queue(out, "spikes.bin", [](FILE *dst, const Record &r) {
++            return std::fwrite(&r, sizeof r, 1, dst) == 1;
++        });
++        if (std::atexit([] { trace()->finish(); }) != 0) std::abort();
++        return queue;
+     }();
+     return file;
+ }
+@@ -43,7 +49,7 @@
+ inline void write(Event kind, uint64_t id, uint64_t start, uint64_t end,
+                   uint64_t a = 0, uint64_t b = 0, uint64_t c = 0, uint64_t thread = 0) {
+     Record r{kind, thread ? thread : thread_id(), id, start, end, a, b, c};
+-    std::fwrite(&r, sizeof r, 1, trace());
++    trace()->push(r);
+ }
+ inline void application_present(uint64_t begin, uint64_t cpu_begin, uint64_t handoff,
+                                  uint64_t handed, uint64_t slept, uint32_t interval, uint32_t refresh) {

@@ -1,0 +1,278 @@
+--- a/runtime/fable_event_wait.h
++++ b/runtime/fable_event_wait.h
+@@ -0,0 +1,27 @@
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++
++// A poll may enter a nested AppKit run loop for an entire Dock animation.
++// Publish a window for the mixer without switching threads on normal events.
++// Closing and claiming race on exactly one atomic. If closing wins, the
++// mixer may not run. If claiming wins, the caller must reacquire ownership.
++class FableEventWait {
++    static constexpr uint64_t claimed = UINT64_MAX;
++    std::atomic<uint64_t> deadline{0};
++
++public:
++    bool open(uint64_t now) {
++        uint64_t idle = 0;
++        return deadline.compare_exchange_strong(idle, now + 8000000, std::memory_order_release);
++    }
++    bool claim(uint64_t now) {
++        auto due = deadline.load(std::memory_order_acquire);
++        return due && due != claimed && now >= due &&
++               deadline.compare_exchange_strong(due, claimed, std::memory_order_acq_rel);
++    }
++    bool close() {
++        return deadline.exchange(0, std::memory_order_acq_rel) == claimed;
++    }
++};
+--- a/runtime/win32.h
++++ b/runtime/win32.h
+@@ -462,6 +462,11 @@
+ // scheduler to its identified DirectSound mix thread until the driver returns.
+ void fable_identify_mixer();
+ bool fable_dedicated_mixer_turn();
++bool fable_render_wait_begin();
++void fable_render_wait_end();
++// Arm only around native event acquisition, never around guest dispatch.
++bool fable_event_begin();
++void fable_event_end(bool armed);
+
+ bool sched_host_modal_begin();
+ void sched_host_modal_end(bool began);
+--- a/runtime/kernel32.cpp
++++ b/runtime/kernel32.cpp
+@@ -15,6 +15,7 @@
+ #include "display_seam.h"
+ #include "memory.h"
+ #include "win32.h"
++#include "fable_event_wait.h"
+ #include "vfs.h"
+ #include "win_path.h"
+ #include "native_seam.h"
+@@ -2777,6 +2778,8 @@
+ }
+
+ void thread_finish_exit_process();
++double fable_poll_limit_locked(size_t me, double seconds);
++void fable_check_poll_locked(size_t me);
+
+ // Caller holds g_sched_m. Waits until `until` (an absolute monotonic time, or
+ // 0 for "no deadline, wake when something changes"). The lock is released
+@@ -2819,7 +2822,9 @@
+         return;
+     if (wait > 1.0)
+         wait = 1.0;
++    wait = fable_poll_limit_locked(me, wait);
+     g_sched_cv.wait_for(g_sched_m, std::chrono::duration<double>(wait));
++    fable_check_poll_locked(me);
+ }
+
+ // ---------------------------------------------------------------------------
+@@ -3481,17 +3486,21 @@
+     // writes the marker before/after the scheduler transfers that ownership.
+     return t_is_guest && t_self == fable_mix_thread && fable_compile_caller != NO_THREAD;
+ }
+-static bool fable_compile_begin() {
+-    if (!t_is_guest || t_atomic)
+-        return false;
+-    std::lock_guard<std::mutex> lock(g_sched_m);
+-    auto *me = cur_thread();
++namespace {
++FableEventWait fable_event_wait;
++
++// Both the explicit render wait and a slow AppKit poll are exclusive
++// intervals. The only other runnable guest is Fable's known DirectSound
++// worker. The scheduler mutex covers all checks and the handoff itself.
++bool fable_transfer_locked(GuestThread *me, bool poll) {
+     if (g_baton != me->index || !me->is_main || me->host_modal || g_exit_requested ||
+         fable_compile_caller != NO_THREAD || fable_mix_thread >= threads().size())
+         return false;
+     auto *worker = threads()[fable_mix_thread];
+     if (worker == me || worker->finished || worker->host_modal || !worker->spawned)
+         return false;
++    if (poll && !fable_event_wait.claim(os_monotonic_ns()))
++        return false;
+     me->host_modal = true;
+     fable_compile_caller = me->index;
+     if (fable_trace_writes()) {
+@@ -3499,24 +3508,55 @@
+         fable_compile_time = sched_now();
+     }
+     g_baton = worker->index; // a sleeping mixer drives its own scheduler deadline
+-    record_handoff_locked(me->index, g_baton, "Fable Metal compilation");
++    record_handoff_locked(me->index, g_baton, poll ? "Fable AppKit event" : "Fable Metal compilation");
+     g_sched_cv.notify_all();
+     return true;
+ }
+-static void fable_compile_end() {
++
++double fable_poll_limit_locked(size_t me, double seconds) {
++    // Limit only the identified worker's existing wait. No extra thread,
++    // timers or periodic notifications on the main thread.
++    if (me == fable_mix_thread && me != g_baton && fable_compile_caller == NO_THREAD)
++        return std::min(seconds, 0.012);
++    return seconds;
++}
++
++void fable_check_poll_locked(size_t me) {
++    if (me == fable_mix_thread && g_baton == 0 && me != 0)
++        fable_transfer_locked(threads()[0], true);
++}
++} // namespace
++
++bool fable_event_begin() {
++    return t_is_guest && !t_atomic && t_self == 0 && fable_event_wait.open(os_monotonic_ns());
++}
++
++bool fable_render_wait_begin() {
++    if (!t_is_guest || t_atomic)
++        return false;
++    std::lock_guard<std::mutex> lock(g_sched_m);
++    return fable_transfer_locked(cur_thread(), false);
++}
++static void fable_wait_end(const char *source) {
+     // Keep the worker-only restriction until me has regained ownership.
+     sched_host_modal_end(true);
+     std::lock_guard<std::mutex> lock(g_sched_m);
+     if (fable_trace_writes())
+-        fprintf(stderr, "[fable-audio] Metal compile start=%.6f elapsed=%.3f mixer-writes=%u\n",
+-                fable_compile_time, sched_now() - fable_compile_time, fable_compile_writes);
++        fprintf(stderr, "[fable-audio] %s start=%.6f elapsed=%.3f mixer-writes=%u\n",
++                source, fable_compile_time, sched_now() - fable_compile_time, fable_compile_writes);
+     fable_compile_caller = NO_THREAD;
+     g_sched_cv.notify_all();
+ }
+
+-#if defined(__APPLE__)
+-extern "C" void fable_set_pipeline_callbacks(bool (*)(), void (*)()) __attribute__((weak_import));
+-#endif
++void fable_render_wait_end() {
++    fable_wait_end("Metal wait");
++}
++
++void fable_event_end(bool armed) {
++    if (armed && fable_event_wait.close())
++        fable_wait_end("AppKit event");
++}
++
+ void fable_identify_mixer() {
+     if (!t_is_guest)
+         return;
+@@ -3532,14 +3572,9 @@
+     if (fable_mix_thread < threads().size() && !threads()[fable_mix_thread]->finished)
+         return;
+     fable_mix_thread = worker->index;
+-#if defined(__APPLE__)
+-    if (fable_set_pipeline_callbacks) {
+-        fable_set_pipeline_callbacks(fable_compile_begin, fable_compile_end);
+-        if (fable_trace_writes())
+-            fprintf(stderr, "[fable-audio] Metal compile worker index=%zu start=0x%08x\n",
+-                    worker->index, worker->start);
+-    }
+-#endif
++    if (fable_trace_writes())
++        fprintf(stderr, "[fable-audio] mixer index=%zu start=0x%08x\n",
++                worker->index, worker->start);
+ }
+
+ void sched_atomic_enter(uint32_t esp) {
+--- a/dx/d3d9.cpp
++++ b/dx/d3d9.cpp
+@@ -7614,12 +7614,17 @@
+ COM_HOST_SLOTS(d3d9_IDirect3DPixelShader9, IF_D3DPIXELSHADER9, g_pixelshader9, true)
+ COM_HOST_SLOTS(d3d9_IDirect3DStateBlock9, IF_D3DSTATEBLOCK9, g_stateblock9, true)
+
++// Register on the graphics side so runtime-only tools and GDI tests
++// have no link dependency on the Metal renderer.
++extern "C" void fable_set_pipeline_callbacks(bool (*)(), void (*)());
++
+ void d3d9_register() {
+     static bool done = false;
+     if (done)
+         return;
+     done = true;
+
++    fable_set_pipeline_callbacks(fable_render_wait_begin, fable_render_wait_end);
+     d3d9_IDirect3D9_host::define("d3d9.dll", "IDirect3D9");
+     d3d9_IDirect3DDevice9_host::define("d3d9.dll", "IDirect3DDevice9");
+     d3d9_IDirect3DResource9_host::define("d3d9.dll", "IDirect3DResource9");
+--- a/host/sdl/main.cpp
++++ b/host/sdl/main.cpp
+@@ -1578,10 +1578,13 @@
+     bool first = true;
+     for (;;) {
+         bool got;
++        const bool armed = fable_event_begin();
+         if (first && seconds > 0.0)
+             got = SDL_WaitEventTimeout(&event, int(seconds * 1000.0));
+         else
+             got = SDL_PollEvent(&event);
++        // Delivery can run guest hooks, so regain ownership first.
++        fable_event_end(armed);
+         first = false;
+         if (!got)
+             break;
+--- a/runtime/tests/runtime_tests.cpp
++++ b/runtime/tests/runtime_tests.cpp
+@@ -14,6 +14,7 @@
+ #include "../discovery.h"
+ #include "../memory.h"
+ #include "../win32.h"
++#include "../fable_event_wait.h"
+ #include "../native_seam.h"
+ #include "../../platform/os.h"
+ #include "game_config.h"
+@@ -871,6 +872,42 @@
+ // it refuses matters as much as what it keeps: the next pass hands every
+ // recorded address to the translator as an entry point, and one the translator
+ // refuses ends discovery there.
++static void test_fable_event_wait() {
++    FableEventWait wait;
++    check(!wait.claim(10000000), "cannot claim outside SDL");
++    check(wait.open(11) && !wait.open(12), "nested poll cannot replace the original");
++    check(!wait.claim(8000010), "short poll does not transfer");
++    check(!wait.close() && !wait.claim(9000000), "closed poll cannot be claimed late");
++    check(wait.open(20) && wait.claim(8000020), "slow poll hands off");
++    check(!wait.claim(9000020) && !wait.open(9000021), "only one transfer per poll");
++    check(wait.close() && !wait.close(), "exactly one reacquire");
++
++    // Exercise both orders without sleeping on the wall clock.
++    std::atomic<unsigned> offered{0}, finished{0};
++    std::atomic<bool> accepted{false};
++    constexpr unsigned turns = 2048;
++    std::thread mixer([&] {
++        for (unsigned i = 1; i <= turns; ++i) {
++            while (offered.load() < i) std::this_thread::yield();
++            accepted.store(wait.claim(uint64_t(i) + 9000000));
++            finished.store(i);
++        }
++    });
++    unsigned taken = 0, mismatches = 0;
++    for (unsigned i = 1; i <= turns; ++i) {
++        if (!wait.open(i)) ++mismatches;
++        offered.store(i);
++        if (i % 3 == 0)
++            while (finished.load() < i) std::this_thread::yield();
++        const bool reclaim = wait.close();
++        while (finished.load() < i) std::this_thread::yield();
++        if (reclaim) ++taken;
++        if (accepted.load() != reclaim) ++mismatches;
++    }
++    mixer.join();
++    check(!mismatches && taken >= turns / 3, "poll owner matches every concurrent claim");
++}
++
+ static void test_discovery_recorder(const char *output = nullptr) {
+     uint32_t code = 0, data = 0;
+     for (const SectionInfo &sec : loader_sections()) {
+@@ -8250,6 +8287,7 @@
+     test_strict_import_abort();
+     test_unsupported_diagnostics();
+     test_loader();
++    test_fable_event_wait();
+     test_discovery_recorder();
+     test_pe_exports();
+     test_dll_lifetime();

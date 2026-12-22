@@ -1,0 +1,41 @@
+--- a/host/CMakeLists.txt
++++ b/host/CMakeLists.txt
+@@ -259,12 +259,21 @@
+   endif()
+   set_target_properties(recomp_app PROPERTIES OUTPUT_NAME ${RECOMP_APP_NAME})
+   if(APPLE AND NOT IOS)
+-    add_executable(configure_launcher ${HOST}/configure_launcher.cpp ${HOST}/controls/json.cpp)
+-    target_link_libraries(configure_launcher PRIVATE recomp_platform)
+-    target_include_directories(configure_launcher PRIVATE ${RECOMP_ROOT})
+-    target_compile_definitions(configure_launcher PRIVATE RECOMP_APP_NAME="${RECOMP_APP_NAME}")
++    set(launcher_sources "${RECOMP_GAME_DIR}/native/launcher/Library.swift"
++                         "${RECOMP_GAME_DIR}/native/launcher/Language.swift"
++                         "${RECOMP_GAME_DIR}/native/launcher/GameProfile.swift"
++                         "${RECOMP_GAME_DIR}/native/launcher/EngineSettings.swift"
++                         "${RECOMP_GAME_DIR}/native/launcher/EnginePanel.swift"
++                         "${RECOMP_GAME_DIR}/native/launcher/Theme.swift"
++                         "${RECOMP_GAME_DIR}/native/launcher/FunctionKeys.swift"
++                         "${RECOMP_GAME_DIR}/native/launcher/Launcher.swift")
++    add_custom_command(OUTPUT "${RECOMP_OUT}/ConfigureLauncher"
++      COMMAND /usr/bin/xcrun swiftc -swift-version 5 -parse-as-library -O
++              -target arm64-apple-macos14.0 -module-cache-path "${CMAKE_BINARY_DIR}/launcher-cache"
++              ${launcher_sources} -o "${RECOMP_OUT}/ConfigureLauncher"
++      DEPENDS ${launcher_sources} VERBATIM)
++    add_custom_target(configure_launcher DEPENDS "${RECOMP_OUT}/ConfigureLauncher")
+     add_dependencies(recomp_app configure_launcher)
+-    set_target_properties(configure_launcher PROPERTIES OUTPUT_NAME ConfigureLauncher)
+   endif()
+   if(ANDROID)
+     # SDLActivity loads libmain.so from the APK's native library directory.
+--- a/tools/library.py
++++ b/tools/library.py
+@@ -1593,7 +1593,8 @@
+             with (configure_contents / "Info.plist").open("wb") as plist:
+                 plistlib.dump({"CFBundleExecutable": "ConfigureLauncher",
+                     "CFBundleIdentifier": cfg["game"]["bundle_id"] + ".configure",
+-                    "CFBundleName": "Configure " + cfg["game"]["name"],
++                    "CFBundleName": "Fable Launcher", "CFBundleDisplayName": "Fable Launcher",
++                    "NSHighResolutionCapable": True, "NSPrincipalClass": "NSApplication",
+                     "CFBundlePackageType": "APPL", "LSMinimumSystemVersion": macos_minimum}, plist,
+                     fmt=plistlib.FMT_XML)
+             game_bundle = publish_root / f"{cfg['game']['app_name']}.app"

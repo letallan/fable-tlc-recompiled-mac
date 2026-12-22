@@ -1,0 +1,699 @@
+--- /dev/null
++++ b/runtime/fiber_locals.h
+@@ -0,0 +1,33 @@
++#pragma once
++#include <array>
++#include <cstddef>
++#include <cstdlib>
++
++namespace recomp_fiber {
++// Addresses of these objects must survive suspension: guest_call holds a
++// Callbacks reference across guest execution and SEH stores live setjmp frames.
++enum class Key { Seh, Callbacks, Jumps, Profile, HookStack, HookScopes, Count };
++struct State {
++    struct Slot { void *value = nullptr; void (*destroy)(void *) = nullptr; };
++    std::array<Slot, static_cast<size_t>(Key::Count)> slots{};
++    const void *owner = nullptr;
++    ~State() {
++        for (auto &slot : slots)
++            if (slot.value) slot.destroy(slot.value);
++    }
++    State() = default;
++    State(const State &) = delete;
++};
++inline thread_local State root;
++inline thread_local State *selected = nullptr;
++
++template<class T, Key key> inline T &local() {
++    State &state = selected ? *selected : root;
++    auto &slot = state.slots[static_cast<size_t>(key)];
++    if (!slot.value) {
++        slot.value = new T{};
++        slot.destroy = [](void *p) { delete static_cast<T *>(p); };
++    }
++    return *static_cast<T *>(slot.value);
++}
++} // namespace recomp_fiber
+--- /dev/null
++++ b/runtime/fiber_runtime.h
+@@ -0,0 +1,14 @@
++#pragma once
++#include "x86.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++// Select the host continuation state belonging to the next stack on this
++// OS thread. A null incoming handle starts a fresh fiber. The returned handle
++// belongs to the suspended stack and is consumed by its next activation.
++void *recomp_fiber_runtime_swap(X86 *cpu, void *incoming);
++void recomp_fiber_runtime_dispose(void *inactive);
++#ifdef __cplusplus
++}
++#endif
+--- a/runtime/seh.cpp
++++ b/runtime/seh.cpp
+@@ -1,5 +1,7 @@
+ // x86 registration-chain dispatch and host checkpoints for Delphi frames.
+ #include "seh.h"
++#include "fiber_runtime.h"
++#include "fiber_locals.h"
+ #include "imports.h"
+ #include "memory.h"
+ #include "mods_seam.h"
+@@ -70,7 +72,7 @@
+             release_dispatch(d);
+     }
+ };
+-thread_local SehState tls_state;
++SehState &seh_state() { return recomp_fiber::local<SehState, recomp_fiber::Key::Seh>(); }
+ #ifdef POPM_TESTING
+ thread_local RecompSehUnhandledHook unhandled_hook = nullptr;
+ #endif
+@@ -78,7 +80,7 @@
+ // Verbose traces retain guest addresses only; they distinguish an omitted
+ // establishment from a checkpoint retired while its registration remains live.
+ void trace_frames(X86 *c, const char *phase) {
+-    SehState &state = tls_state;
++    SehState &state = seh_state();
+     LOGV("SEH %s: pending=%08x EIP=%08x ESP=%08x live=%zu", phase, state.g_seh_pending_target,
+          c->eip, c->r[R_ESP], state.frames.size());
+     if (log_level() < 2)
+@@ -142,7 +144,7 @@
+ }
+ 
+ SehDispatch *new_dispatch(X86 *c, uint32_t supplied_record = 0, uint32_t fault_eip = 0) {
+-    SehState &state = tls_state;
++    SehState &state = seh_state();
+     if (supplied_record && !gm_valid(supplied_record, RECORD_BYTES))
+         invalid_chain(c, 0, supplied_record, "invalid exception record");
+     uint32_t storage = heap_alloc(RECORD_BYTES + CONTEXT_BYTES, true);
+@@ -156,7 +158,7 @@
+ }
+ 
+ void finish_dispatch(SehDispatch *d) {
+-    SehState &state = tls_state;
++    SehState &state = seh_state();
+     if (state.dispatches.empty() || state.dispatches.back() != d)
+         invalid_chain(d->cpu, 0, d->record, "dispatch ownership mismatch");
+     state.dispatches.pop_back();
+@@ -227,6 +229,28 @@
+ 
+ extern "C" {
+ 
++void *recomp_fiber_runtime_swap(X86 *cpu, void *incoming) {
++    auto *out = recomp_fiber::selected ? recomp_fiber::selected : &recomp_fiber::root;
++    auto *in = incoming ? static_cast<recomp_fiber::State *>(incoming) : new recomp_fiber::State;
++    if ((out != &recomp_fiber::root && out->owner != cpu) ||
++        (in != &recomp_fiber::root && in->owner && in->owner != cpu))
++        std::abort();
++    in->owner = cpu;
++    recomp_fiber::selected = in == &recomp_fiber::root ? nullptr : in;
++    // The profiler publishes one slot per OS thread. Its top frame belongs to
++    // the newly selected call stack, including idle when that stack is empty.
++    if (recomp_profile_enabled) recomp_profile_truncate(recomp_profile_depth());
++    return out;
++}
++
++void recomp_fiber_runtime_dispose(void *inactive) {
++    auto *state = static_cast<recomp_fiber::State *>(inactive);
++    if (!state || state == &recomp_fiber::root) return;
++    if (state == recomp_fiber::selected) std::abort();
++    delete state;
++}
++
++
+ // Windows x86 CONTEXT register offsets. Writes the control, integer and
+ // segment sets; the caller owns ContextFlags and the floating-point/debug
+ // areas, matching CONTEXT_FULL's coverage.
+@@ -247,7 +271,7 @@
+ // Inspection only: do not repair or dereference an invalid link. Retain the
+ // last valid boundary so one message bounds the first corrupting guest code.
+ void recomp_seh_validate_chain_body(X86 *c, const char *phase, const char *detail) {
+-    SehState &state = tls_state;
++    SehState &state = seh_state();
+     auto &last = state.diagnostics[c];
+     if (last.failed)
+         return;
+@@ -291,7 +315,7 @@
+ }
+ 
+ jmp_buf *recomp_seh_frame_enter(X86 *c) {
+-    SehState &state = tls_state;
++    SehState &state = seh_state();
+     recomp_seh_validate_chain(c, "enter", "");
+     uint32_t reg = chain_head(c);
+     validate_registration(c, reg, 0);
+@@ -312,12 +336,12 @@
+ }
+ 
+ uint64_t recomp_seh_frame_mark(X86 *) {
+-    SehState &state = tls_state;
++    SehState &state = seh_state();
+     return state.generation;
+ }
+ 
+ void recomp_seh_frame_orphan(X86 *c, uint64_t mark) {
+-    SehState &state = tls_state;
++    SehState &state = seh_state();
+     for (SehFrame *f : state.frames)
+         if (f->cpu == c && f->generation > mark && !f->retired &&
+             f->callback_depth == recomp_callback_depth() && f->registration >= c->r[R_ESP]) {
+@@ -328,7 +352,7 @@
+ }
+ 
+ jmp_buf *recomp_seh_frame_adopt(X86 *c) {
+-    SehState &state = tls_state;
++    SehState &state = seh_state();
+     for (size_t i = state.frames.size(); i-- > 0;) {
+         SehFrame *f = state.frames[i];
+         if (f->cpu != c || !f->orphan || f->callback_depth != recomp_callback_depth())
+@@ -346,7 +370,7 @@
+ }
+ 
+ void recomp_seh_frame_leave(X86 *c) {
+-    SehState &state = tls_state;
++    SehState &state = seh_state();
+     recomp_seh_validate_chain(c, "leave", "");
+     // FS:[0] has already been restored by the guest epilogue. It may do
+     // this before popping local storage, while ESP is still below the removed
+@@ -374,14 +398,14 @@
+ }
+ 
+ uint32_t recomp_seh_pending_target(void) {
+-    SehState &state = tls_state;
++    SehState &state = seh_state();
+     return state.g_seh_pending_target;
+ }
+ 
+ // Called only for computed jumps, before even an existing dispatch-table hit.
+ // The dispatcher keeps its own ESP; the pending registration identifies env.
+ void recomp_seh_intercept(X86 *c, uint32_t target) {
+-    SehState &state = tls_state;
++    SehState &state = seh_state();
+     recomp_seh_validate_chain(c, "intercept", "");
+     trace_frames(c, "intercept");
+     uint32_t reg = state.g_seh_pending_target;
+@@ -423,7 +447,7 @@
+ }
+ 
+ void recomp_seh_land(X86 *c) {
+-    SehState &state = tls_state;
++    SehState &state = seh_state();
+     trace_frames(c, "landing");
+     SehFrame *landing = state.landing;
+     if (!landing || landing->cpu != c || !landing->finished)
+@@ -446,7 +470,7 @@
+ }
+ 
+ void recomp_seh_callback_leave(X86 *c, uint32_t depth) {
+-    SehState &state = tls_state;
++    SehState &state = seh_state();
+     for (size_t i = state.frames.size(); i-- > 0;) {
+         SehFrame *f = state.frames[i];
+         if (f->cpu != c)
+@@ -466,7 +490,7 @@
+ }
+ 
+ void recomp_seh_reset(X86 *c) {
+-    SehState &state = tls_state;
++    SehState &state = seh_state();
+     if (c)
+         state.diagnostics.erase(c);
+     else
+@@ -503,7 +527,7 @@
+ // the dispatcher and lands on the saved host checkpoint.
+ void recomp_seh_unwind(X86 *c, uint32_t target, uint32_t target_ip, uint32_t record,
+                        uint32_t retval) {
+-    SehState &state = tls_state;
++    SehState &state = seh_state();
+     recomp_seh_validate_chain(c, "unwind", "");
+     trace_frames(c, "unwind begin");
+     SehDispatch *d = new_dispatch(c, record);
+@@ -540,7 +564,7 @@
+     unhandled_hook = hook;
+ }
+ uint32_t recomp_seh_test_frame_count(X86 *c) {
+-    SehState &state = tls_state;
++    SehState &state = seh_state();
+     uint32_t n = 0;
+     for (SehFrame *f : state.frames)
+         if (f->cpu == c)
+--- a/runtime/imports.cpp
++++ b/runtime/imports.cpp
+@@ -1,3 +1,4 @@
++#include "fiber_locals.h"
+ #include "imports.h"
+ #include "loader.h"
+ #include "pe.h"
+@@ -810,12 +811,7 @@
+     }
+ };
+ Callbacks &callback_state() {
+-    static thread_local Callbacks *cached = nullptr;
+-    if (!cached) {
+-        static thread_local Callbacks owned;
+-        cached = &owned;
+-    }
+-    return *cached;
++    return recomp_fiber::local<Callbacks, recomp_fiber::Key::Callbacks>();
+ }
+ } // namespace
+ 
+--- a/runtime/cpu.cpp
++++ b/runtime/cpu.cpp
+@@ -1,3 +1,4 @@
++#include "fiber_locals.h"
+ // cpu.cpp - the CPU-level call-outs x86.h declares as "provided by
+ // runtime/": import dispatch, unknown call targets, divide errors
+ // and the handful of privileged or environment-sensing instructions.
+@@ -62,12 +63,12 @@
+ };
+ // Keyed by the guest jmp_buf address. Heap allocated so a record outlives the
+ // frame that created it.
+-std::map<uint32_t, SetjmpRecord *> &setjmps() {
+-    static std::map<uint32_t, SetjmpRecord *> m;
+-    return m;
+-}
+-// Read after a longjmp, so it must not be a local of the returning frame.
+-X86 *g_setjmp_ctx = nullptr;
++struct FiberJumps {
++    std::map<uint32_t, SetjmpRecord *> frames;
++    uint32_t raising_at = 0;
++    ~FiberJumps() { for (auto &item : frames) delete item.second; }
++};
++FiberJumps &fiber_jumps() { return recomp_fiber::local<FiberJumps, recomp_fiber::Key::Jumps>(); }
+ } // namespace
+ 
+ namespace {
+@@ -498,7 +499,7 @@
+     // than a flag keeps this honest across the raise's longjmp: an unrelated
+     // fault elsewhere still gets its exception, and only a genuine loop on
+     // one instruction is refused.
+-    static thread_local uint32_t raising_at = 0;
++    auto &raising_at = fiber_jumps().raising_at;
+     if (c && c->eip != raising_at && exception_info_block(c, &info)) {
+         // EXCEPTION_ACCESS_VIOLATION's two parameters: the kind of access,
+         // 0 for a read and 1 for a write, then the address.
+@@ -656,7 +657,7 @@
+ // ---------------------------------------------------------------------------
+ jmp_buf *recomp_setjmp_prepare(X86 *c) {
+     uint32_t buf = rd32(c->r[R_ESP] + 4); // cdecl argument 0
+-    SetjmpRecord *&rec = setjmps()[buf];
++    SetjmpRecord *&rec = fiber_jumps().frames[buf];
+     if (!rec)
+         rec = new SetjmpRecord();
+     rec->buf = buf;
+@@ -664,7 +665,6 @@
+     rec->profile_depth = recomp_profile_depth();
+     rec->callback_depth = recomp_callback_depth();
+     rec->armed = true;
+-    g_setjmp_ctx = c;
+     // Leave a marker in the guest jmp_buf so a stale buffer is recognisable.
+     if (buf) {
+         wr32(buf, 0x4d504f50u /* 'POPM' */);
+@@ -695,8 +695,8 @@
+ void recomp_longjmp(X86 *c) {
+     uint32_t buf = rd32(c->r[R_ESP] + 4);
+     int value = (int)rd32(c->r[R_ESP] + 8);
+-    auto it = setjmps().find(buf);
+-    if (it == setjmps().end() || !it->second->armed) {
++    auto it = fiber_jumps().frames.find(buf);
++    if (it == fiber_jumps().frames.end() || !it->second->armed) {
+         LOGW("_longjmp(%08x, %d): no matching _setjmp, cannot unwind", buf, value);
+         abort();
+     }
+@@ -713,7 +713,6 @@
+     recomp_seh_callback_leave(c, rec->callback_depth + 1);
+     recomp_callback_truncate(rec->callback_depth);
+     *c = rec->saved; // guest registers as they were at the _setjmp
+-    g_setjmp_ctx = c;
+     LOGV("_longjmp(%08x, %d): restoring ESP=%08x", buf, value, c->r[R_ESP]);
+     longjmp(rec->env, value);
+ }
+--- a/runtime/profile.cpp
++++ b/runtime/profile.cpp
+@@ -1,3 +1,4 @@
++#include "fiber_locals.h"
+ #include "profile.h"
+ #include <algorithm>
+ #include <chrono>
+@@ -27,10 +28,12 @@
+ namespace {
+ struct ThreadState {
+     ProfileSlot slot;
+-    std::vector<uint32_t> stack;
+ };
+ // Intentionally process-lifetime: a sampler snapshot can outlive thread exit.
+ thread_local ThreadState *local = nullptr;
++std::vector<uint32_t> &profile_stack() {
++    return recomp_fiber::local<std::vector<uint32_t>, recomp_fiber::Key::Profile>();
++}
+ struct State {
+     std::atomic<bool> stop{false};
+     std::thread sampler;
+@@ -116,20 +119,20 @@
+         sched_register_profile_slot(&local->slot);
+         start();
+     }
+-    local->stack.push_back(index);
++    profile_stack().push_back(index);
+     local->slot.top.store(index, std::memory_order_relaxed);
+ }
+ extern "C" uint32_t recomp_profile_depth() {
+     if (!recomp_profile_enabled)
+         return 0;
+-    return local ? static_cast<uint32_t>(local->stack.size()) : 0;
++    return local ? static_cast<uint32_t>(profile_stack().size()) : 0;
+ }
+ extern "C" void recomp_profile_truncate(uint32_t depth) {
+     if (!recomp_profile_enabled || !local)
+         return;
+-    if (depth < local->stack.size())
+-        local->stack.resize(depth);
+-    local->slot.top.store(local->stack.empty() ? PROFILE_IDLE : local->stack.back(),
++    if (depth < profile_stack().size())
++        profile_stack().resize(depth);
++    local->slot.top.store(profile_stack().empty() ? PROFILE_IDLE : profile_stack().back(),
+                           std::memory_order_relaxed);
+ }
+ extern "C" void recomp_profile_pop() {
+--- a/mods/hooks.cpp
++++ b/mods/hooks.cpp
+@@ -1,3 +1,4 @@
++#include "../runtime/fiber_locals.h"
+ #include "display_settings.h"
+ // hooks.cpp - the mutable dispatch layer.
+ //
+@@ -145,7 +146,7 @@
+ };
+ // Trivially destructible on purpose: a guest longjmp across these frames must
+ // not need to run anything.
+-thread_local ThreadStack t_stack = {};
++ThreadStack &t_stack() { return recomp_fiber::local<ThreadStack, recomp_fiber::Key::HookStack>(); }
+ std::atomic<bool> g_hook_stack_used{false};
+ 
+ // `after_ret` says the guest RET has already happened, so eip is the caller's
+@@ -365,17 +366,17 @@
+ 
+ const char *mods_push_active_callback(const char *desc) {
+     g_hook_stack_used.store(true, std::memory_order_relaxed);
+-    const char *prev = t_stack.active;
+-    t_stack.active = desc;
++    const char *prev = t_stack().active;
++    t_stack().active = desc;
+     return prev;
+ }
+ 
+ void mods_pop_active_callback(const char *previous) {
+-    t_stack.active = previous;
++    t_stack().active = previous;
+ }
+ 
+ const char *mods_active_callback_desc() {
+-    return t_stack.active ? t_stack.active : "";
++    return t_stack().active ? t_stack().active : "";
+ }
+ 
+ // ---------------------------------------------------------------- dispatch
+@@ -386,8 +387,8 @@
+ // has, the invocation is abandoned: no later phase of it may run, because the
+ // frame those phases would report against is gone.
+ bool inv_is_live(const PopHookInvocation *inv) {
+-    size_t slot = (size_t)(inv - t_stack.frames);
+-    return t_stack.depth > slot;
++    size_t slot = (size_t)(inv - t_stack().frames);
++    return t_stack().depth > slot;
+ }
+ } // namespace
+ 
+@@ -396,7 +397,7 @@
+ static void mods_hook_dispatch(X86 *c, uint32_t index) {
+     // A guest longjmp may have jumped over invocations left on this thread.
+     mods_hooks_unwind_to_esp(c->r[R_ESP]);
+-    if (t_stack.depth >= MODS_MAX_DEPTH) {
++    if (t_stack().depth >= MODS_MAX_DEPTH) {
+         // Deeper recursion than the foundation tracks: run the original so the
+         // guest is never left mid-call, and say so once.
+         LOGW("mods: hook recursion deeper than %d at %08x; running the original", MODS_MAX_DEPTH,
+@@ -406,7 +407,7 @@
+     }
+ 
+     g_hook_stack_used.store(true, std::memory_order_relaxed);
+-    PopHookInvocation *inv = &t_stack.frames[t_stack.depth++];
++    PopHookInvocation *inv = &t_stack().frames[t_stack().depth++];
+     // Only the scalars: the three chains are 2 KB and copy_chain fills each
+     // up to its count, which is all anything reads.
+     inv->n_before = inv->n_after = inv->n_replace = 0;
+@@ -496,9 +497,9 @@
+ 
+     // Pop only what is still ours: a callback that unwound this frame already
+     // dropped it, and decrementing again would take somebody else's.
+-    if (t_stack.depth && &t_stack.frames[t_stack.depth - 1] == inv) {
++    if (t_stack().depth && &t_stack().frames[t_stack().depth - 1] == inv) {
+         mods_view_truncate(inv->view_depth);
+-        --t_stack.depth;
++        --t_stack().depth;
+     }
+ }
+ 
+@@ -1055,8 +1056,8 @@
+         pending().push_back(p);
+     }
+     sched_registry_unlock();
+-    t_stack.depth = 0;
+-    t_stack.active = nullptr;
++    t_stack().depth = 0;
++    t_stack().active = nullptr;
+     mods_view_reset();
+     // The events module installed hooks of its own and remembers that it did;
+     // a registry holding nothing must not leave it believing otherwise.
+@@ -1064,7 +1065,7 @@
+ }
+ 
+ uint32_t mods_hook_depth() {
+-    return t_stack.depth;
++    return t_stack().depth;
+ }
+ 
+ #ifdef POPM_TESTING
+@@ -1081,7 +1082,7 @@
+ PopModStatus mods_guest_call(const PopModApi *api, uint32_t addr, uint32_t ecx,
+                              const uint32_t *args, uint32_t nargs, uint32_t *out_eax) {
+     (void)api;
+-    if (!t_stack.depth)
++    if (!t_stack().depth)
+         return POP_E_STATE;
+     // IAT entries point at allocated runtime trampolines, not translated
+     // functions. Permit those entries while rejecting arbitrary addresses.
+@@ -1089,7 +1090,7 @@
+         return POP_E_NOSYMBOL;
+     if (nargs > 16 || (nargs && !args))
+         return POP_E_INVAL;
+-    X86 *c = t_stack.frames[t_stack.depth - 1].cpu;
++    X86 *c = t_stack().frames[t_stack().depth - 1].cpu;
+     X86 saved = *c;
+     uint32_t esp = (c->r[R_ESP] - 512u) & ~3u;
+     esp -= 4u * nargs;
+@@ -1109,9 +1110,9 @@
+ 
+ PopModStatus mods_call_original(const PopModApi *api, uint32_t addr, pop_cpu_v1 *cpu) {
+     (void)api;
+-    if (!t_stack.depth)
++    if (!t_stack().depth)
+         return POP_E_STATE;
+-    PopHookInvocation *inv = &t_stack.frames[t_stack.depth - 1];
++    PopHookInvocation *inv = &t_stack().frames[t_stack().depth - 1];
+     if (inv->phase == POP_PHASE_AFTER)
+         return POP_E_STATE;
+     if (recomp_index_of(addr) < 0)
+@@ -1144,7 +1145,7 @@
+ // Reject repeated/after-phase delegation and stop committing state if an unwind abandoned the call.
+ PopModStatus mods_call_next(const PopModApi *api, PopHookInvocation *inv, pop_cpu_v1 *cpu) {
+     (void)api;
+-    if (!inv || !t_stack.depth)
++    if (!inv || !t_stack().depth)
+         return POP_E_INVAL;
+     if (inv->phase == POP_PHASE_AFTER)
+         return POP_E_STATE;
+@@ -1196,9 +1197,9 @@
+ PopModStatus mods_hook_return(const PopModApi *api, pop_cpu_v1 *cpu, uint32_t eax,
+                               uint32_t arg_bytes) {
+     (void)api;
+-    if (!t_stack.depth)
++    if (!t_stack().depth)
+         return POP_E_STATE;
+-    PopHookInvocation *inv = &t_stack.frames[t_stack.depth - 1];
++    PopHookInvocation *inv = &t_stack().frames[t_stack().depth - 1];
+     // An after hook runs once the RET has already happened: it may only edit
+     // committed results.
+     if (inv->phase == POP_PHASE_AFTER)
+@@ -1237,11 +1238,11 @@
+         return;
+     bool dropped = false;
+     uint32_t keep_views = 0;
+-    while (t_stack.depth && t_stack.frames[t_stack.depth - 1].esp_at_entry < esp) {
++    while (t_stack().depth && t_stack().frames[t_stack().depth - 1].esp_at_entry < esp) {
+         // Every abandoned frame remembers how many snapshots existed before it
+         // began, so an outer invocation keeps the view it is still using.
+-        keep_views = t_stack.frames[t_stack.depth - 1].view_depth;
+-        --t_stack.depth;
++        keep_views = t_stack().frames[t_stack().depth - 1].view_depth;
++        --t_stack().depth;
+         dropped = true;
+     }
+     if (dropped) {
+@@ -1250,10 +1251,10 @@
+         // would otherwise keep naming the abandoned callback and a later crash
+         // would blame the wrong mod. The surviving frame knows what is running
+         // in it, which is the answer.
+-        t_stack.active = t_stack.depth ? t_stack.frames[t_stack.depth - 1].active_desc : nullptr;
+-    }
+-    if (!t_stack.depth)
+-        t_stack.active = nullptr;
++        t_stack().active = t_stack().depth ? t_stack().frames[t_stack().depth - 1].active_desc : nullptr;
++    }
++    if (!t_stack().depth)
++        t_stack().active = nullptr;
+     // A guest longjmp jumped over hook frames. Anything a callback in one of
+     // those frames had open is now unreachable: its own cleanup code will
+     // never run, because the jump went straight past it. The capture harness
+@@ -1308,8 +1309,8 @@
+ // Entry stacks belong to the existing unwind-aware invocation stack. Sprite
+ // provenance never keeps a separate "current entity" that a longjmp can leak.
+ uint32_t mods_hook_ancestor_stack(uint32_t addr) {
+-    for (uint32_t i = t_stack.depth; i; --i)
+-        if (t_stack.frames[i - 1].addr == addr)
+-            return t_stack.frames[i - 1].esp_at_entry;
++    for (uint32_t i = t_stack().depth; i; --i)
++        if (t_stack().frames[i - 1].addr == addr)
++            return t_stack().frames[i - 1].esp_at_entry;
+     return 0;
+ }
+--- a/mods/callback_scopes.cpp
++++ b/mods/callback_scopes.cpp
+@@ -1,3 +1,4 @@
++#include "../runtime/fiber_locals.h"
+ // Callback scopes are nested per guest thread so hooks can restore the exact
+ // outer scope after a nested call or an unwind.
+ #include <deque>
+@@ -6,7 +7,7 @@
+ 
+ namespace {
+ // A deque keeps outer scopes in place while nested callbacks push their own.
+-thread_local std::deque<bool> scopes;
++std::deque<bool> &scopes() { return recomp_fiber::local<std::deque<bool>, recomp_fiber::Key::HookScopes>(); }
+ } // namespace
+ 
+ #ifdef POPM_TESTING
+@@ -20,29 +21,29 @@
+ #ifdef POPM_TESTING
+     ++test_view_pushes;
+ #endif
+-    scopes.push_back(true);
++    scopes().push_back(true);
+ }
+ 
+ void mods_view_pop() {
+     // Pop only the innermost scope; an empty stack is harmless during reset.
+-    if (!scopes.empty())
+-        scopes.pop_back();
++    if (!scopes().empty())
++        scopes().pop_back();
+ }
+ 
+ void mods_view_reset() {
+-    scopes.clear();
++    scopes().clear();
+ }
+ 
+ uint32_t mods_view_depth() {
+-    return (uint32_t)scopes.size();
++    return (uint32_t)scopes().size();
+ }
+ 
+ void mods_view_truncate(uint32_t depth) {
+     // Guest unwinds restore a saved depth rather than blindly popping once.
+-    while (scopes.size() > depth)
+-        scopes.pop_back();
++    while (scopes().size() > depth)
++        scopes().pop_back();
+ }
+ 
+ bool mods_view_active() {
+-    return !scopes.empty();
++    return !scopes().empty();
+ }
+--- a/runtime/tests/seh_tests.cpp
++++ b/runtime/tests/seh_tests.cpp
+@@ -4,6 +4,8 @@
+ #include "../memory.h"
+ #include "../profile.h"
+ #include "../seh.h"
++#include "../fiber_runtime.h"
++#include "../intrinsics.h"
+ #include "../win32.h"
+ #include "../../platform/os.h"
+ #include <cstdio>
+@@ -125,7 +127,46 @@
+     // its pending caller, rather than dispatch that entry a second time.
+     return target == LANDING || target == GUEST_RETURN_SENTINEL ? 0 : -1;
+ }
++// Both microthreads reuse the same guest stack addresses. Their C continuations
++// and jump buffers have distinct lifetimes even when they share one X86.
++static void fiber_callback(X86 *cpu) {
++    CHECK(recomp_callback_depth() == 1);
++    uint32_t record = cpu->r[R_ESP] - 64;
++    registration(cpu, record, 0xffffffff, handler_search);
++    recomp_seh_frame_enter(cpu);
++    const auto generation = recomp_seh_frame_mark(cpu);
++    wr32(cpu->r[R_ESP] + 4, record - 64);
++    auto *root_jump = recomp_setjmp_prepare(cpu);
++    recomp_profile_push(17);
++    const auto root_depth = recomp_profile_depth();
++    X86 snapshot = *cpu;
++    void *main = recomp_fiber_runtime_swap(cpu, nullptr);
++    CHECK(!memcmp(&snapshot, cpu, sizeof snapshot));
++    CHECK(recomp_callback_depth() == 0 && recomp_seh_frame_mark(cpu) == 0);
++    CHECK(recomp_profile_depth() == 0 && recomp_setjmp_prepare(cpu) != root_jump);
++    recomp_seh_frame_enter(cpu);
++    void *nested = recomp_fiber_runtime_swap(cpu, main);
++    CHECK(recomp_callback_depth() == 1 && recomp_seh_frame_mark(cpu) == generation);
++    CHECK(recomp_setjmp_prepare(cpu) == root_jump && recomp_profile_depth() == root_depth);
++    main = recomp_fiber_runtime_swap(cpu, nested);
++    CHECK(recomp_callback_depth() == 0 && recomp_seh_frame_mark(cpu) == 1);
++    nested = recomp_fiber_runtime_swap(cpu, main);
++    recomp_fiber_runtime_dispose(nested);
++    recomp_profile_pop();
++    wr32(cpu->fs_base, 0xffffffff);
++    recomp_seh_frame_leave(cpu);
++    cpu->r[R_EAX] = 0x1234;
++    cpu->eip = rd32(cpu->r[R_ESP]);
++    cpu->r[R_ESP] += 4;
++    recomp_callback_return(cpu);
++    CHECK(false);
++}
++
+ extern "C" void recomp_call(X86 *c, uint32_t target) {
++    if (target == 0x0d033000) {
++        fiber_callback(c);
++        return;
++    }
+     if (target == handler_search) {
+         search(c);
+         return;
+@@ -756,6 +797,14 @@
+         fatal_case(argv[1]);
+         return 1;
+     }
++    {
++        X86 cpu{};
++        loader_init_context(&cpu);
++        const uint32_t dummy = 0;
++        CHECK(guest_call(&cpu, 0x0d033000, &dummy, 1) == 0x1234);
++        CHECK(recomp_callback_depth() == 0);
++        recomp_seh_reset(&cpu);
++    }
+     delay_load_return();
+     chain_walk();
+     div_error_faults();

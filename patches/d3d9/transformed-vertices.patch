@@ -1,0 +1,94 @@
+--- a/dx/d3d_bridge_helpers.h
++++ b/dx/d3d_bridge_helpers.h
+@@ -56,6 +56,26 @@
+ struct D3d9HostDevice {
+     rust::Box<recomp::d3d::D3d9Device> value;
+     bool native_present_available = true;
++    std::set<uint32_t> screen_space_declarations;
++
++    // D3D9 skips vertex processing for D3DDECLUSAGE_POSITIONT, even if a VS
++    // remains bound. Use the renderer's existing XYZRHW path for this draw.
++    struct VertexProcessing {
++        D3d9HostDevice &device;
++        uint32_t previous = 0;
++        explicit VertexProcessing(D3d9HostDevice &device) : device(device) {
++            if (device.screen_space_declarations.empty() ||
++                !device.screen_space_declarations.count(device.vertex_declaration().value))
++                return;
++            previous = device.shader(false).value;
++            if (previous)
++                device.set_shader(false, 0);
++        }
++        ~VertexProcessing() {
++            if (previous)
++                device.set_shader(false, previous);
++        }
++    };
+ 
+     D3d9HostDevice() : value(recomp::d3d::new_d3d9_device()) {}
+ 
+@@ -96,16 +116,19 @@
+     }
+     recomp::d3d::Status draw_primitive(uint32_t primitive, uint32_t start_vertex,
+                                        uint32_t primitive_count) {
++        VertexProcessing processing(*this);
+         return recomp::d3d::d3d9_draw_primitive(*value, primitive, start_vertex, primitive_count);
+     }
+     recomp::d3d::Status draw_indexed_primitive(uint32_t primitive, int32_t base_vertex,
+                                                uint32_t min_index, uint32_t num_vertices,
+                                                uint32_t start_index, uint32_t primitive_count) {
++        VertexProcessing processing(*this);
+         return recomp::d3d::d3d9_draw_indexed_primitive(*value, primitive, base_vertex, min_index,
+                                                         num_vertices, start_index, primitive_count);
+     }
+     recomp::d3d::Status draw_primitive_up(uint32_t primitive, uint32_t primitive_count,
+                                           rust::Slice<const uint8_t> vertices, uint32_t stride) {
++        VertexProcessing processing(*this);
+         return recomp::d3d::d3d9_draw_primitive_up(*value, primitive, primitive_count, vertices,
+                                                    stride);
+     }
+@@ -115,6 +138,7 @@
+                                                   uint32_t index_format,
+                                                   rust::Slice<const uint8_t> vertices,
+                                                   uint32_t stride) {
++        VertexProcessing processing(*this);
+         return recomp::d3d::d3d9_draw_indexed_primitive_up(*value, primitive, min_vertex,
+                                                            num_vertices, primitive_count, indices,
+                                                            index_format, vertices, stride);
+@@ -316,7 +340,10 @@
+         return recomp::d3d::d3d9_get_indices(*value);
+     }
+     recomp::d3d::ValueResult create_fvf_declaration(uint32_t fvf) {
+-        return recomp::d3d::d3d9_create_fvf_declaration(*value, fvf);
++        auto result = recomp::d3d::d3d9_create_fvf_declaration(*value, fvf);
++        if (result.status.code == recomp::d3d::StatusCode::Ok && (fvf & 0x400eu) == 4u)
++            screen_space_declarations.insert(result.value);
++        return result;
+     }
+     recomp::d3d::Status set_fvf_binding(uint32_t handle, uint32_t fvf) {
+         return recomp::d3d::d3d9_set_fvf_binding(*value, handle, fvf);
+@@ -326,10 +353,22 @@
+     }
+     recomp::d3d::ValueResult
+     create_vertex_declaration(rust::Slice<const recomp::d3d::D3d9VertexElement> elements) {
+-        return recomp::d3d::d3d9_create_vertex_declaration(*value, elements);
++        auto result = recomp::d3d::d3d9_create_vertex_declaration(*value, elements);
++        if (result.status.code == recomp::d3d::StatusCode::Ok) {
++            for (const auto &element : elements) {
++                if (element.usage == 9 && element.usage_index == 0) {
++                    screen_space_declarations.insert(result.value);
++                    break;
++                }
++            }
++        }
++        return result;
+     }
+     recomp::d3d::Status destroy_declaration(uint32_t handle) {
+-        return recomp::d3d::d3d9_destroy_declaration(*value, handle);
++        auto status = recomp::d3d::d3d9_destroy_declaration(*value, handle);
++        if (status.code == recomp::d3d::StatusCode::Ok)
++            screen_space_declarations.erase(handle);
++        return status;
+     }
+     recomp::d3d::D3d9DeclarationResult declaration_elements(uint32_t handle) const {
+         return recomp::d3d::d3d9_declaration_elements(*value, handle);

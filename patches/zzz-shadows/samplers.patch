@@ -1,0 +1,110 @@
+--- a/dx/d3d9.cpp
++++ b/dx/d3d9.cpp
+@@ -1348,6 +1348,68 @@
+     return s;
+ }
+
++namespace fable_shadow {
++static bool enabled() {
++    static const bool trace = [] {
++        const char *value = os_getenv("FABLE_TRACE_SHADOWS");
++        return value && strcmp(value, "1") == 0;
++    }();
++    return trace;
++}
++
++// Same word slice as the shader bank. d3d9_stage_shader can read past END.
++static uint64_t bank_hash(const std::vector<uint32_t> &code) {
++    if (code.empty() || (code[0] & 0xffffff00u) != 0xffff0100u) return 0;
++    size_t words = 1;
++    while (words < code.size()) {
++        const uint32_t token = code[words++], op = token & 0xffffu;
++        if (op == 0xffff) {
++            constexpr uint64_t key = 0xf1357aea2e62a9c5ull;
++            uint64_t hash = words * key;
++            for (size_t i = 0; i < words; i += 2) {
++                uint64_t pair = code[i];
++                if (i + 1 < words) pair |= uint64_t(code[i + 1]) << 32;
++                hash = (((hash << 5) | (hash >> 59)) ^ pair) * key;
++            }
++            return (hash << 26) | (hash >> 38);
++        }
++        const unsigned n = op == 0xfffe ? (token >> 16) & 0x7fffu
++                                        : fable_shader::count(op, code[0] == 0xffff0104);
++        if (n > code.size() - words) break;
++        words += n;
++    }
++    return 0;
++}
++
++static std::unordered_map<uint32_t, uint64_t> hashes;
++
++static void bindings(D3d9HostDevice &host) {
++    static std::set<std::array<uint64_t, 12>> seen;
++    const auto ps = hashes.find(host.live_bindings[34]);
++    if (ps == hashes.end() || !ps->second || seen.size() >= 512) return;
++    for (unsigned stage = 0; stage < 6; ++stage) {
++        const auto id = host.live_bindings[stage];
++        if (!id) continue;
++        auto *tex = com_get(id);
++        if (!tex || !tex->d3d9_resource || tex->kind != K_D3D9TEXTURE) continue;
++        const auto td = tex->d3d9_resource->texture_descriptor();
++        const auto &d = td.descriptor;
++        if (!d3d_bridge_ok(td.status) || !(d.usage & 1u)) continue;
++        auto state = [&](unsigned type) -> uint32_t {
++            const auto v = host.sampler_state(stage, type);
++            return d3d_bridge_ok(v.status) ? v.value : UINT32_MAX;
++        };
++        const auto u = state(1), v = state(2), mag = state(5), min = state(6), mip = state(7);
++        if (seen.insert({ps->second, stage, id, d.width, d.height, d.format, d.levels,
++                         u, v, mag, min, mip}).second) {
++            fprintf(stderr, "[fable-shadow] ps=%016llx stage=%u tex=%u size=%ux%u fmt=%u levels=%u u=%u v=%u mag=%u min=%u mip=%u\n",
++                    (unsigned long long)ps->second, stage, id, d.width, d.height, d.format,
++                    d.levels, u, v, mag, min, mip);
++        }
++    }
++}
++} // namespace fable_shadow
++
+ static void create_texture_wgpu(X86 *c, recomp::d3d::D3d9TextureKind kind, bool d3dx) {
+     ComObj *dev = this_device9(c);
+     recomp::d3d::D3d9TextureRequest request{};
+@@ -1431,6 +1493,9 @@
+     com_retain_internal(dev);
+     tex->d3d9_owner_retained = true;
+     d3d9_register_wgpu_resource(dev, tex);
++    if (fable_shadow::enabled() && (request.usage & 1u))
++        fprintf(stderr, "[fable-rt] caller=%08x tex=%u size=%ux%u fmt=%u levels=%u\n",
++                rd32(c->r[R_ESP]), tex->id, request.width, request.height, request.format, request.levels);
+     uint32_t view = com_view(tex, iface);
+     if (!view) {
+         com_release(tex);
+@@ -5252,6 +5317,7 @@
+     bool changed = false;
+ public:
+     explicit FableBumpConstants(D3d9HostDevice &host) : device(host) {
++        if (fable_shadow::enabled()) fable_shadow::bindings(host);
+         auto it = fable_programs().find(host.live_bindings[34]);
+         if (it == fable_programs().end() || it->second.matrix_stage < 0) return;
+         const auto &shader = it->second;
+@@ -6853,6 +6919,7 @@
+         com_ret(c, E_OUTOFMEMORY);
+         return;
+     }
++    if (fable_shadow::enabled()) fable_shadow::hashes[o->id] = fable_shadow::bank_hash(code);
+     if (!lower.code.empty()) {
+         code.resize(lower.original_words);
+         fable_programs()[o->id] = {std::move(code), lower.matrix_stage, lower.matrix_register};
+@@ -7256,9 +7323,10 @@
+ }
+
+ static void d3d9_pipeline_object_destroy(ComObj *o) {
++    if (!o)
++        return;
+     fable_programs().erase(o->id);
+-    if (!o)
+-        return;
++    if (fable_shadow::enabled()) fable_shadow::hashes.erase(o->id);
+     ComObj *dev = com_get(o->dev_d3d);
+     if (dev && dev->d3d9_device) {
+         D3d9HostDevice *host = dev->d3d9_device.get();

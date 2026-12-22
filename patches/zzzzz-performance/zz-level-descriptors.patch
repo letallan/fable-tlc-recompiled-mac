@@ -1,0 +1,104 @@
+--- a/dx/d3d_bridge_helpers.h
++++ b/dx/d3d_bridge_helpers.h
+@@ -499,6 +499,14 @@
+     // Errors conservatively keep synchronization enabled.
+     uint64_t guest_locks = 0;
+     std::optional<rust::Box<recomp::d3d::GuestTexture>> guest_texture;
++    // Dimensions and format belong to the texture, not the current sampler,
++    // LOD or backing storage. Allocate only when a game actually asks.
++    struct Levels {
++        std::array<std::array<uint32_t, 8>, 16> desc;
++        uint32_t valid = 0;
++    };
++    std::unique_ptr<Levels> levels;
++    uint32_t level_count = 0;
+
+     D3d9HostResource() : value(recomp::d3d::new_d3d9_resource()) {}
+
+--- a/dx/d3d9.cpp
++++ b/dx/d3d9.cpp
+@@ -5975,12 +5975,16 @@
+         imports_unsupported(c);
+         return;
+     }
+-    recomp::d3d::D3d9TextureDescriptorResult result = tex->d3d9_resource->texture_descriptor();
+-    if (result.status.code != recomp::d3d::StatusCode::Ok) {
+-        com_ret(c, bridge_result(c, result.status));
+-        return;
+-    }
+-    com_ret(c, result.descriptor.levels);
++    auto &resource = *tex->d3d9_resource;
++    if (!resource.level_count) {
++        auto result = resource.texture_descriptor();
++        if (result.status.code != recomp::d3d::StatusCode::Ok) {
++            com_ret(c, bridge_result(c, result.status));
++            return;
++        }
++        resource.level_count = result.descriptor.levels;
++    }
++    com_ret(c, resource.level_count);
+ }
+
+ // (this, Level, pDesc): the same D3DSURFACE_DESC a surface describes itself
+@@ -5989,10 +5993,31 @@
+     ComObj *tex = com_this_arg(c);
+     uint32_t d = arg(c, 2);
+     if (tex && tex->kind == K_D3D9TEXTURE && tex->d3d9_resource) {
++        auto &resource = *tex->d3d9_resource;
++        const uint32_t level = arg(c, 1);
++        const uint32_t bit = level < 16 ? 1u << level : 0;
++        if (resource.levels && (resource.levels->valid & bit) &&
++            guest_memory_validate(nullptr, d, 32)) {
++            const auto &fields = resource.levels->desc[level];
++            // Keep the same guest writes (including watchpoints) as the bridge.
++            memset(gm_ptr(d), 0, 32);
++            for (unsigned i : {0u, 1u, 2u, 3u, 6u, 7u})
++                wr32(d + i * 4, fields[i]);
++            com_ret(c, D3D_OK9);
++            return;
++        }
+         auto callbacks = guest_memory_callbacks();
+-        auto status = recomp::d3d::guest_surface_desc(*tex->d3d9_resource->value,
++        auto status = recomp::d3d::guest_surface_desc(*resource.value,
+                                                       reinterpret_cast<uintptr_t>(&callbacks), d,
+-                                                      arg(c, 1), true);
++                                                      level, true);
++        if (bit && d3d_bridge_ok(status)) {
++            if (!resource.levels)
++                resource.levels.reset(new (std::nothrow) D3d9HostResource::Levels);
++            if (resource.levels) {
++                memcpy(resource.levels->desc[level].data(), gm_ptr(d), 32);
++                resource.levels->valid |= bit;
++            }
++        }
+         com_ret(c, bridge_result(c, status));
+         return;
+     }
+--- a/dx/tests/d3d9_guest_tests.cpp
++++ b/dx/tests/d3d9_guest_tests.cpp
+@@ -123,6 +123,25 @@
+     check(call_method(device, 23, {2, 2, 2, 0, 21, 1, out, 0}) == 0, "texture for D3DX upload");
+     uint32_t texture = rd32(out);
+     if (!texture) return;
++    {
++        const uint32_t desc = sc(0x760);
++        check(call_method(texture, 13) == 2 && call_method(texture, 13) == 2,
++              "level count survives a cache hit");
++        for (uint32_t level : {0u, 1u, 1u, 0u}) {
++            memset(gm_ptr(desc), 0xaa, 32);
++            check(call_method(texture, 17, {level, desc}) == 0 &&
++                  rd32(desc) == 21 && rd32(desc + 4) == 3 && !rd32(desc + 8) &&
++                  rd32(desc + 12) == 1 && !rd32(desc + 16) && !rd32(desc + 20) &&
++                  rd32(desc + 24) == (2u >> level) && rd32(desc + 28) == (2u >> level),
++                  "GetLevelDesc fills all 32 bytes across mip changes");
++        }
++        check(call_method(texture, 17, {0, 0}) != 0, "cached mip still rejects a null address");
++        check(call_method(texture, 17, {1, GUEST_SIZE - 16}) != 0,
++              "cached mip still rejects a short destination");
++        check(call_method(texture, 17, {2, desc}) != 0 &&
++              call_method(texture, 17, {0xffffffffu, desc}) != 0,
++              "invalid levels cannot hit a cached mip");
++    }
+     check(call_method(texture, 18, {0, out}) == 0, "level zero for SDK 25");
+     uint32_t surface = rd32(out);
+     if (!surface) return;

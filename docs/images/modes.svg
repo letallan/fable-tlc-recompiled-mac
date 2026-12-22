@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="360" viewBox="0 0 1280 360" role="img" aria-labelledby="title description">
+  <title id="title">Bowerstone · M1 Max · NEW + FG</title>
+  <desc id="description">Native game FPS at 1920 × 1200 and 3840 × 2400. A separate MetalFX test at 1920 × 1200 produced 59.94 game frames and 59.92 generated frames per second.</desc>
+  <defs>
+    <linearGradient id="forest" x1="0" x2="1" y1="0" y2=".6">
+      <stop stop-color="#0b1c1e"/><stop offset="1" stop-color="#14342e"/>
+    </linearGradient>
+    <pattern id="hatched" patternUnits="userSpaceOnUse" width="12" height="12">
+      <rect width="12" height="12" fill="#87d4c7"/>
+      <path d="M-1 1L1 -1M-1 13L13 -1M11 13L13 11" stroke="#528f82" stroke-width="2.4" opacity=".62"/>
+    </pattern>
+  </defs>
+  <path fill="url(#forest)" d="M0 0H1280V360H0Z"/>
+  <path d="M14 14H1266V346H14Z" stroke="#80734f" stroke-width="1.5" fill="none"/>
+  <path d="M26 50V26H50ZM1230 26H1254V50ZM1254 310V334H1230ZM50 334H26V310Z" fill="#d2ac61"/>
+  <g font-family="Helvetica, Arial, sans-serif" fill="#eef2dc">
+    <text x="66" y="72" font-family="Georgia, 'Times New Roman', serif" font-size="35" font-weight="bold" fill="#fff3cd">Bowerstone · M1 Max · 120 Hz</text>
+    <g font-size="25" font-weight="bold">
+      <path d="M817 46H849V70H817Z" fill="#ffd076"/><text x="864" y="68" fill="#ffda91">NEW FPS</text>
+      <path d="M1040 46H1072V70H1040Z" fill="url(#hatched)"/><text x="1087" y="68" fill="#a2e2d6">FG FPS</text>
+    </g>
+    <path d="M364 96V294M574 96V294M784 96V294M994 96V294M1204 96V294" stroke="#536359" stroke-width="2" stroke-dasharray="4 5"/>
+    <g font-size="23" text-anchor="middle" fill="#bed0c3">
+      <text x="364" y="320">0</text><text x="574" y="320">30</text><text x="784" y="320">60</text><text x="994" y="320">90</text><text x="1204" y="320">120</text>
+    </g>
+    <g font-size="29">
+      <text x="66" y="138">1920 × 1200</text>
+      <text x="66" y="208">3840 × 2400</text>
+      <text x="66" y="266">MetalFX · 1.5× + FG</text>
+      <text x="66" y="295" font-size="22" fill="#bed0c3">1920 × 1200</text>
+    </g>
+    <path d="M364 106h809.725v44H364ZM364 176h791.408v44H364ZM364 246h419.592v44H364Z" fill="#ffd076"/>
+    <path d="M783.592 246h419.417v44H783.592Z" fill="url(#hatched)"/>
+    <g font-size="28" fill="#0b1c1e" font-weight="bold" text-anchor="end">
+      <text x="1156" y="138">115.68</text>
+      <text x="1137" y="208">113.06</text>
+      <text x="765" y="278">59.94</text><text x="1184" y="278">59.92</text>
+    </g>
+  </g>
+</svg>

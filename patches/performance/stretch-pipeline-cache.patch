@@ -1,0 +1,300 @@
+--- a/graphics/d3d8-wgpu/src/d3d9/copy.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/copy.rs
+@@ -263,71 +263,25 @@
+     })
+ }
+ 
+-#[allow(clippy::too_many_arguments)]
+-fn blit(
++#[derive(Clone)]
++pub(super) struct BlitPipeline {
++    layout: wgpu::BindGroupLayout,
++    sampler: wgpu::Sampler,
++    pipeline: wgpu::RenderPipeline,
++}
++
++fn blit_pipeline(
+     gpu: &D3d9Gpu,
+-    src: &SurfaceView,
+-    src_rect: Rect,
+-    dst: &SurfaceView,
+-    dst_rect: Rect,
+-    filter: u32,
++    dst_format: wgpu::TextureFormat,
++    filter_mode: wgpu::FilterMode,
+     op: &'static str,
+-) -> Result<(), RenderError> {
+-    let src_format = wgpu_format(src, op)?;
+-    let dst_format = wgpu_format(dst, op)?;
+-    let src_features = src_format.guaranteed_format_features(gpu.features());
+-    if !src_features
+-        .flags
+-        .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
+-    {
+-        return Err(RenderError::new(op, "source format is not filterable"));
+-    }
+-    let dst_features = dst_format.guaranteed_format_features(gpu.features());
+-    if !dst_features
+-        .allowed_usages
+-        .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+-    {
+-        return Err(RenderError::new(
+-            op,
+-            "destination format is not a valid render attachment",
+-        ));
+-    }
+-    if !dst
+-        .texture
+-        .usage()
+-        .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+-    {
+-        return Err(RenderError::new(
+-            op,
+-            "destination texture lacks render-attachment usage",
+-        ));
+-    }
+-    let src_view = subresource_view(src, op, "d3d9-copy-source")?;
+-    let dst_view = subresource_view(dst, op, "d3d9-copy-target")?;
+-    let params = [
+-        src_rect.left as f32 / src.width as f32,
+-        src_rect.top as f32 / src.height as f32,
+-        src_rect.width() as f32 / src.width as f32,
+-        src_rect.height() as f32 / src.height as f32,
+-        dst_rect.left as f32,
+-        dst_rect.top as f32,
+-        dst_rect.width() as f32,
+-        dst_rect.height() as f32,
+-        if opaque_format(src.format) || opaque_format(dst.format) {
+-            1.0
+-        } else {
+-            0.0
+-        },
+-        0.0,
+-        0.0,
+-        0.0,
+-    ];
+-    let filter_mode = if filter == D3DTEXF_LINEAR {
+-        wgpu::FilterMode::Linear
+-    } else {
+-        wgpu::FilterMode::Nearest
+-    };
+-    gpu.validate(op, || {
++) -> Result<BlitPipeline, RenderError> {
++    let mut pipelines = gpu.blit_pipelines.lock().unwrap();
++    let key = (dst_format, filter_mode);
++    if let Some(pipeline) = pipelines.get(&key) {
++        return Ok(pipeline.clone());
++    }
++    let built = gpu.validate(op, || {
+         let module = gpu
+             .device
+             .create_shader_module(wgpu::ShaderModuleDescriptor {
+@@ -367,13 +321,6 @@
+                     },
+                 ],
+             });
+-        let uniform = gpu
+-            .device
+-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+-                label: Some("d3d9-copy-params"),
+-                contents: bytemuck::cast_slice(&params),
+-                usage: wgpu::BufferUsages::UNIFORM,
+-            });
+         let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
+             label: Some("d3d9-copy-sampler"),
+             address_mode_u: wgpu::AddressMode::ClampToEdge,
+@@ -385,24 +332,6 @@
+             lod_min_clamp: 0.0,
+             lod_max_clamp: 0.0,
+             ..Default::default()
+-        });
+-        let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+-            label: Some("d3d9-copy"),
+-            layout: &layout,
+-            entries: &[
+-                wgpu::BindGroupEntry {
+-                    binding: 0,
+-                    resource: wgpu::BindingResource::TextureView(&src_view),
+-                },
+-                wgpu::BindGroupEntry {
+-                    binding: 1,
+-                    resource: wgpu::BindingResource::Sampler(&sampler),
+-                },
+-                wgpu::BindGroupEntry {
+-                    binding: 2,
+-                    resource: uniform.as_entire_binding(),
+-                },
+-            ],
+         });
+         let pipeline_layout = gpu
+             .device
+@@ -438,6 +367,111 @@
+                 multiview_mask: None,
+                 cache: None,
+             });
++        Ok(BlitPipeline {
++            layout,
++            sampler,
++            pipeline,
++        })
++    })?;
++    pipelines.insert(key, built.clone());
++    Ok(built)
++}
++
++#[allow(clippy::too_many_arguments)]
++fn blit(
++    gpu: &D3d9Gpu,
++    src: &SurfaceView,
++    src_rect: Rect,
++    dst: &SurfaceView,
++    dst_rect: Rect,
++    filter: u32,
++    op: &'static str,
++) -> Result<(), RenderError> {
++    let src_format = wgpu_format(src, op)?;
++    let dst_format = wgpu_format(dst, op)?;
++    let src_features = src_format.guaranteed_format_features(gpu.features());
++    if !src_features
++        .flags
++        .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
++    {
++        return Err(RenderError::new(op, "source format is not filterable"));
++    }
++    let dst_features = dst_format.guaranteed_format_features(gpu.features());
++    if !dst_features
++        .allowed_usages
++        .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
++    {
++        return Err(RenderError::new(
++            op,
++            "destination format is not a valid render attachment",
++        ));
++    }
++    if !dst
++        .texture
++        .usage()
++        .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
++    {
++        return Err(RenderError::new(
++            op,
++            "destination texture lacks render-attachment usage",
++        ));
++    }
++    let src_view = subresource_view(src, op, "d3d9-copy-source")?;
++    let dst_view = subresource_view(dst, op, "d3d9-copy-target")?;
++    let params = [
++        src_rect.left as f32 / src.width as f32,
++        src_rect.top as f32 / src.height as f32,
++        src_rect.width() as f32 / src.width as f32,
++        src_rect.height() as f32 / src.height as f32,
++        dst_rect.left as f32,
++        dst_rect.top as f32,
++        dst_rect.width() as f32,
++        dst_rect.height() as f32,
++        if opaque_format(src.format) || opaque_format(dst.format) {
++            1.0
++        } else {
++            0.0
++        },
++        0.0,
++        0.0,
++        0.0,
++    ];
++    let filter_mode = if filter == D3DTEXF_LINEAR {
++        wgpu::FilterMode::Linear
++    } else {
++        wgpu::FilterMode::Nearest
++    };
++    let BlitPipeline {
++        layout,
++        sampler,
++        pipeline,
++    } = blit_pipeline(gpu, dst_format, filter_mode, op)?;
++    gpu.validate(op, || {
++        let uniform = gpu
++            .device
++            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
++                label: Some("d3d9-copy-params"),
++                contents: bytemuck::cast_slice(&params),
++                usage: wgpu::BufferUsages::UNIFORM,
++            });
++        let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
++            label: Some("d3d9-copy"),
++            layout: &layout,
++            entries: &[
++                wgpu::BindGroupEntry {
++                    binding: 0,
++                    resource: wgpu::BindingResource::TextureView(&src_view),
++                },
++                wgpu::BindGroupEntry {
++                    binding: 1,
++                    resource: wgpu::BindingResource::Sampler(&sampler),
++                },
++                wgpu::BindGroupEntry {
++                    binding: 2,
++                    resource: uniform.as_entire_binding(),
++                },
++            ],
++        });
+         gpu.record(|encoder, _| {
+             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                 label: Some("d3d9-copy"),
+@@ -841,6 +875,23 @@
+ 
+     #[test]
+     #[ignore = "requires an accessible Apple Metal GPU"]
++    fn stretch_rect_reuses_validated_pipelines() {
++        let ctx = pollster::block_on(GpuContext::new_headless_d3d9()).expect("Metal context");
++        let gpu = D3d9Gpu::from_context(&ctx);
++        use wgpu::FilterMode::{Linear, Nearest};
++        use wgpu::TextureFormat::{Bgra8Unorm, Rgba8Unorm};
++        let first = blit_pipeline(&gpu, Rgba8Unorm, Nearest, "StretchRect").unwrap();
++        let same = blit_pipeline(&gpu.clone(), Rgba8Unorm, Nearest, "StretchRect").unwrap();
++        assert_eq!(first.pipeline, same.pipeline);
++        assert_eq!(first.sampler, same.sampler);
++        let linear = blit_pipeline(&gpu, Rgba8Unorm, Linear, "StretchRect").unwrap();
++        assert_ne!(first.sampler, linear.sampler);
++        let bgra = blit_pipeline(&gpu, Bgra8Unorm, Nearest, "StretchRect").unwrap();
++        assert_ne!(first.pipeline, bgra.pipeline);
++    }
++
++    #[test]
++    #[ignore = "requires an accessible Apple Metal GPU"]
+     fn stretch_rect_preserves_argb_across_physical_channel_orders() {
+         let ctx = pollster::block_on(GpuContext::new_headless_d3d9()).expect("Metal context");
+         let gpu = D3d9Gpu::from_context(&ctx);
+--- a/graphics/d3d8-wgpu/src/d3d9/gpu.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/gpu.rs
+@@ -1,4 +1,6 @@
+ use super::format;
++use super::copy::BlitPipeline;
++use std::collections::HashMap;
+ use crate::RenderError;
+ use crate::backend::GpuContext;
+ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+@@ -360,6 +362,8 @@
+     queue: wgpu::Queue,
+     pending: Arc<Mutex<PendingWork>>,
+     loss: D3d9Loss,
++    pub(super) blit_pipelines:
++        Arc<Mutex<HashMap<(wgpu::TextureFormat, wgpu::FilterMode), BlitPipeline>>>,
+     mipgen: Arc<Mutex<MipGenState>>,
+     depth_upload: Arc<Mutex<Option<DepthUpload>>>,
+ }
+@@ -377,6 +381,7 @@
+             queue: self.queue.clone(),
+             pending: Arc::clone(&self.pending),
+             loss: self.loss.clone(),
++            blit_pipelines: Arc::clone(&self.blit_pipelines),
+             mipgen: Arc::clone(&self.mipgen),
+             depth_upload: Arc::clone(&self.depth_upload),
+         }
+@@ -422,6 +427,7 @@
+             queue: gpu.queue.clone(),
+             pending: pending_work(gpu),
+             loss,
++            blit_pipelines: Arc::new(Mutex::new(HashMap::new())),
+             mipgen: Arc::new(Mutex::new(MipGenState::default())),
+             depth_upload: Arc::new(Mutex::new(None)),
+         }

@@ -1,0 +1,300 @@
+--- a/graphics/d3d8-wgpu/src/d3d9.rs
++++ b/graphics/d3d8-wgpu/src/d3d9.rs
+@@ -268,7 +268,13 @@
+     },
+ }
+
++// Registrations own the handles. Reuse those handles, never a cached
++// locked/unlocked value: the game can change it between consecutive draws.
++type DrawLocks = Arc<[Arc<AtomicU32>]>;
++
+ struct DrawViews {
++    locks: [Option<DrawLocks>; 2],
++    fresh: [Option<Arc<AtomicBool>>; 2],
+     key: (u32, u32, u64),
+     target: SurfaceView,
+     depth: Option<SurfaceView>,
+@@ -283,12 +289,14 @@
+ }
+
+ struct ActiveBinding {
++    locks: Option<DrawLocks>,
+     id: u32,
+     lod: Option<Arc<AtomicU32>>,
+ }
+
+ #[derive(Clone)]
+ struct CachedBinding {
++    locks: Option<DrawLocks>,
+     id: u32,
+     lod: Option<Arc<AtomicU32>>,
+     binding: draw::BoundTexture,
+@@ -490,7 +498,7 @@
+     draw_views: Option<Box<DrawViews>>,
+     draw_textures: Option<Box<DrawTextures>>,
+     view_cache: RefCell<FastMap<TextureViewKey, wgpu::TextureView>>,
+-    locks: FastMap<u32, Vec<Arc<AtomicU32>>>,
++    locks: FastMap<u32, DrawLocks>,
+     draw: draw::D3d9DrawState,
+     present_ring: Option<present::PresentRing>,
+     queries: query::D3d9Queries,
+@@ -1839,10 +1847,10 @@
+             "resource id is already registered",
+         );
+     }
+-    device.locks.insert(id, resource.lock_handles());
++    invalidate_draw_id(device, id);
++    device.locks.insert(id, resource.lock_handles().into());
+     if let Some(entry) = gpu_entry_from_resource(resource) {
+         register_gpu_entry(device, id, entry);
+-        device.registry_epoch += 1;
+     }
+     status(StatusCode::Ok, "")
+ }
+@@ -1976,7 +1984,8 @@
+         Ok(lock) => lock,
+         Err(error) => return bridge_error(error),
+     };
+-    device.locks.insert(id, vec![lock]);
++    invalidate_draw_id(device, id);
++    device.locks.insert(id, Arc::from([lock]));
+     register_gpu_entry(
+         device,
+         id,
+@@ -1996,7 +2005,6 @@
+             fresh: fresh_or_new(resource.level_freshness(face, level)),
+         },
+     );
+-    device.registry_epoch += 1;
+     status(StatusCode::Ok, "")
+ }
+
+@@ -2032,22 +2040,38 @@
+     }
+ }
+
++// Adding a buffer or dropping an unrelated level alias cannot change the
++// current views. Purge every use of a replaced ID, including dormant entries.
++// Device reset and implicit-target changes still advance the global epoch.
++fn invalidate_draw_id(device: &mut D3d9Device, id: u32) {
++    if device.draw_views.as_ref().is_some_and(|v| v.key.0 == id || v.key.1 == id) {
++        device.draw_views = None;
++    }
++    if let Some(textures) = &mut device.draw_textures {
++        textures.by_id.remove(&id);
++        let len = textures.active.len();
++        if let Some(first) = textures.bindings[..len].iter()
++            .position(|entry| entry.as_ref().is_some_and(|b| b.id == id))
++        {
++            stats::record(|s| {
++                s.texture_epoch_invalidations += 1;
++                s.texture_invalidated_slots += (len - first) as u64;
++            });
++            for old in &mut textures.bindings[first..len] {
++                *old = None;
++            }
++            textures.active.truncate(first);
++        }
++    }
++}
++
+ pub fn d3d9_unregister_resource(device: &mut D3d9Device, id: u32) -> Status {
+     device.resources.remove(&id);
+     if let Some(released) = device.registry.remove(&id) {
+         release_gpu_entry(device, &released);
+     }
+-    device.registry_epoch += 1;
++    invalidate_draw_id(device, id);
+     device.locks.remove(&id);
+-    device.draw_views = None;
+-    stats::record(|s| {
+-        if let Some(textures) = &device.draw_textures {
+-            s.texture_epoch_invalidations += 1;
+-            s.texture_invalidated_slots +=
+-                textures.bindings.iter().filter(|b| b.is_some()).count() as u64;
+-        }
+-    });
+-    device.draw_textures = None;
+     if device.render_target_id == id {
+         device.render_target_id = 0;
+     }
+@@ -4602,11 +4626,12 @@
+     id: u32,
+     operation: &'static str,
+ ) -> Result<(), RenderError> {
+-    if device
+-        .locks
+-        .get(&id)
+-        .is_some_and(|locks| locks.iter().any(|l| l.load(Ordering::Acquire) != 0))
+-    {
++    check_locks(device.locks.get(&id), operation)
++}
++
++#[inline]
++fn check_locks(locks: Option<&DrawLocks>, operation: &'static str) -> Result<(), RenderError> {
++    if locks.is_some_and(|locks| locks.iter().any(|l| l.load(Ordering::Acquire) != 0)) {
+         Err(invalid(operation, "resource has an outstanding lock"))
+     } else {
+         Ok(())
+@@ -4813,7 +4838,7 @@
+         lod: lod.as_ref().map_or(0, |lod| lod.load(Ordering::Acquire)),
+         levels: texture.mip_level_count(),
+     };
+-    Ok(CachedBinding { id, lod, binding })
++    Ok(CachedBinding { id, lod, binding, locks: device.locks.get(&id).cloned() })
+ }
+
+ fn bound_textures_cached(
+@@ -4827,7 +4852,6 @@
+             continue;
+         }
+         let stage = stage as u32;
+-        require_unlocked(device, id, "Draw texture")?;
+         let same = bindings[slot].as_ref().is_some_and(|b| b.id == id)
+             && active[slot].stage == stage;
+         if same {
+@@ -4852,14 +4876,20 @@
+                 }
+             };
+             cached.binding.stage = stage;
+-            bindings[slot] = Some(ActiveBinding { id: cached.id, lod: cached.lod });
++            bindings[slot] = Some(ActiveBinding {
++                id: cached.id,
++                lod: cached.lod,
++                locks: cached.locks,
++            });
+             if slot < active.len() {
+                 active[slot] = cached.binding;
+             } else {
+                 active.push(cached.binding);
+             }
+         }
+-        if let Some(lod) = bindings[slot].as_ref().and_then(|b| b.lod.as_ref()) {
++        let bound = bindings[slot].as_ref().expect("active texture slot");
++        check_locks(bound.locks.as_ref(), "Draw texture")?;
++        if let Some(lod) = &bound.lod {
+             active[slot].lod = lod.load(Ordering::Acquire);
+         }
+         slot += 1;
+@@ -4908,17 +4938,20 @@
+     }
+ }
+
+-fn mark_target_fresh(device: &D3d9Device, id: u32) {
++fn target_freshness(device: &D3d9Device, id: u32) -> Option<&Arc<AtomicBool>> {
+     if id == 0 || id == u32::MAX {
+-        return;
+-    }
+-    let fresh = match device.registry.get(&id) {
++        return None;
++    }
++    match device.registry.get(&id) {
+         Some(GpuRegistryEntry::Texture { fresh, .. })
+         | Some(GpuRegistryEntry::TextureAlias { fresh, .. })
+-        | Some(GpuRegistryEntry::Surface { fresh, .. }) => Some(Arc::clone(fresh)),
++        | Some(GpuRegistryEntry::Surface { fresh, .. }) => Some(fresh),
+         _ => None,
+-    };
+-    if let Some(fresh) = fresh {
++    }
++}
++
++fn mark_target_fresh(device: &D3d9Device, id: u32) {
++    if let Some(fresh) = target_freshness(device, id) {
+         fresh.store(true, Ordering::Release);
+     }
+ }
+@@ -4932,9 +4965,9 @@
+     }
+ }
+
+-fn mark_draw_fresh(device: &D3d9Device) {
++fn mark_draw_fresh(device: &D3d9Device, views: &DrawViews) {
+     if device.state.render_state(168).unwrap_or(0) != 0 {
+-        mark_target_fresh(device, device.render_target_id);
++        if let Some(fresh) = &views.fresh[0] { fresh.store(true, Ordering::Release); }
+     }
+     let depth_write = device.state.render_state(7).unwrap_or(0) != 0
+         && device.state.render_state(14).unwrap_or(0) != 0;
+@@ -4944,7 +4977,7 @@
+             .iter()
+             .any(|&state| device.state.render_state(state).unwrap_or(1) != 1);
+     if depth_write || stencil_write {
+-        mark_target_fresh(device, device.depth_target_id);
++        if let Some(fresh) = &views.fresh[1] { fresh.store(true, Ordering::Release); }
+     }
+ }
+
+@@ -4973,23 +5006,30 @@
+             "depth surface is smaller than the render target",
+         ));
+     }
+-    Ok(Box::new(DrawViews { key, target, depth }))
++    let ids = [key.0, key.1];
++    let mut locks = ids.map(|id| device.locks.get(&id).cloned());
++    if depth.is_none() {
++        locks[1] = None;
++    }
++    let fresh = ids.map(|id| target_freshness(device, id).cloned());
++    Ok(Box::new(DrawViews { key, target, depth, locks, fresh }))
+ }
+
+ fn dispatch_draw(device: &mut D3d9Device, command: draw::DrawCommand) -> Result<(), RenderError> {
+     stats::record(|s| s.draws += 1);
+     device.resource_gpu()?;
+-    require_unlocked(device, device.render_target_id, "D3D9 surface")?;
+-    if device.depth_target_id != 0 {
+-        require_unlocked(device, device.depth_target_id, "D3D9 surface")?;
+-    }
+     let key = (
+         device.render_target_id,
+         device.depth_target_id,
+         device.registry_epoch,
+     );
+     let views = match device.draw_views.take() {
+-        Some(views) if views.key == key => views,
++        Some(views) if views.key == key => {
++            for locks in &views.locks {
++                check_locks(locks.as_ref(), "D3D9 surface")?;
++            }
++            views
++        }
+         _ => resolve_draw_views(device, key)?,
+     };
+     let mut textures = match device.draw_textures.take() {
+@@ -5032,11 +5072,12 @@
+         &device.objects,
+         &snapshot,
+     );
++    if result.is_ok() {
++        mark_draw_fresh(device, &views);
++    }
+     device.draw_views = Some(views);
+     device.draw_textures = Some(textures);
+-    result?;
+-    mark_draw_fresh(device);
+-    Ok(())
++    result
+ }
+
+ fn target_metadata(device: &D3d9Device, id: u32) -> Option<(u32, u32, u32)> {
+--- a/dx/tests/d3d9_guest_tests.cpp
++++ b/dx/tests/d3d9_guest_tests.cpp
+@@ -341,6 +341,17 @@
+           "bind point texture");
+     pixel({0xffff0101,66,0xb00f0000,1,0x800f0000,0xb0e40000,0xffff});
+     check(call_method(dev,57,{156,1}) == 0, "enable point sprites");
++    render(true,true);
++    // Warm up the draw caches before taking a lock through a level alias.
++    // The following draw must observe the still-bound texture's live lock.
++    check(call_method(texture,18,{0,out}) == 0, "get bound texture level alias");
++    const auto alias = rd32(out);
++    check(call_method(alias,13,{lock,0,0x10}) == 0, "lock bound texture via alias");
++    check(call_method(dev,41) == 0, "begin locked point scene");
++    check(call_method(dev,81,{1,1,2}) == 0x8876086c, "reject a locked texture on a cached draw");
++    check(call_method(dev,42) == 0, "end locked point scene");
++    check(call_method(alias,14) == 0, "unlock bound texture alias");
++    call_method(alias,2);
+     render(true,true);
+     for (uint32_t object : {shader,declaration,vb,texture}) call_method(object,2);
+ }

@@ -1,0 +1,229 @@
+--- a/runtime/memory.cpp
++++ b/runtime/memory.cpp
+@@ -215,7 +215,53 @@
+ size_t g_block_live = 0, g_block_tombs = 0;
+ Blk *g_node_pool = nullptr;
+ const Blk *kHashTomb = (const Blk *)1;
+-Blk *g_free_root = nullptr;
++// Index by the page of a free range's start, even for ranges that span
++// several pages. The tree above page roots stores exact maximum lengths.
++// A first-fit search can skip whole subtrees without chasing guest blocks.
++constexpr unsigned kFreeShift = 14;
++constexpr unsigned kFreePages =
++    1u + ((HEAP_LIMIT - HEAP_BASE - 1u) >> kFreeShift);
++constexpr unsigned free_capacity() {
++    unsigned slots = 1;
++    while (slots < kFreePages)
++        slots <<= 1;
++    return slots;
++}
++constexpr unsigned kFreeCapacity = free_capacity();
++static Blk *g_free_roots[kFreePages];
++// Hold one transient range outside the per-page tree. Temporary vectors
++// commonly free a block and request it again on the very next call.
++static Blk *g_recent;
++constexpr unsigned kFreeHints = 4;
++// Leaves found by earlier first-fit searches. Zero means unknown. A hint
++// is a lower bound, checked against the current leaf size on every use.
++static unsigned g_free_hints[kFreeHints];
++static_assert(HEAP_BASE > 0 && (HEAP_BASE & 15u) == 0 && (HEAP_LIMIT & 15u) == 0);
++static uint32_t g_free_sizes[2 * kFreeCapacity];
++
++static void free_reset() {
++    g_recent = nullptr;
++    memset(g_free_hints, 0, sizeof g_free_hints);
++    memset(g_free_roots, 0, sizeof g_free_roots);
++    memset(g_free_sizes, 0, sizeof g_free_sizes);
++}
++static unsigned free_page(uint32_t addr) {
++    return (addr - HEAP_BASE) >> kFreeShift;
++}
++static void free_size_changed(unsigned page, uint32_t size) {
++    // A shrinking page never lowers the earliest possible fit. A growing
++    // page can only affect the thresholds it has just crossed.
++    const unsigned leaf = page + kFreeCapacity;
++    const unsigned end = std::min(kFreeHints, size >> 4);
++    for (unsigned bin = g_free_sizes[leaf] >> 4; bin < end; ++bin)
++        g_free_hints[bin] = std::min(g_free_hints[bin], leaf);
++    for (unsigned index = leaf; index; index >>= 1) {
++        if (g_free_sizes[index] == size)
++            break;
++        g_free_sizes[index] = size;
++        size = std::max(size, g_free_sizes[index ^ 1]);
++    }
++}
+ uint64_t g_total_allocs = 0, g_total_frees = 0;
+
+ uint32_t free_max_size(const Blk *n) {
+@@ -295,12 +341,27 @@
+ }
+ void free_index_add(Blk *n) {
+     n->free_left = n->free_right = nullptr;
++    // The displaced range becomes searchable in its page. Include it
++    // before comparing the index and the new range on the next search.
++    std::swap(g_recent, n);
++    if (!n)
++        return;
+     n->free_priority = free_priority(n->addr);
+     n->free_max_size = n->size;
+-    g_free_root = free_insert(g_free_root, n);
++    unsigned page = free_page(n->addr);
++    auto &root = g_free_roots[page];
++    root = free_insert(root, n);
++    free_size_changed(page, root->free_max_size);
+ }
+ void free_index_remove(Blk *n) {
+-    g_free_root = free_erase(g_free_root, n->addr);
++    if (g_recent == n) {
++        g_recent = nullptr;
++        return;
++    }
++    unsigned page = free_page(n->addr);
++    auto &root = g_free_roots[page];
++    root = free_erase(root, n->addr);
++    free_size_changed(page, free_max_size(root));
+     n->free_left = n->free_right = nullptr;
+     n->free_max_size = 0;
+ }
+@@ -321,6 +382,54 @@
+     }
+     return first_fit(root->free_right, need, align);
+ }
++static Blk *free_first_indexed(uint32_t need, uint32_t align) {
++    if (g_free_sizes[1] < need)
++        return nullptr;
++    const unsigned bin = (need >> 4) - 1;
++    unsigned i = 1;
++    if (bin < kFreeHints && align == 16 && g_free_sizes[g_free_hints[bin]] >= need)
++        i = g_free_hints[bin];
++    for (;;) {
++        while (i < kFreeCapacity) {
++            i *= 2;
++            i += g_free_sizes[i] < need;
++        }
++        // Padding can make a sufficiently large range unusable for higher
++        // alignments. Continue at the first qualifying subtree to the right.
++        auto *root = g_free_roots[i - kFreeCapacity];
++        if (align == 16) {
++            if (bin < kFreeHints)
++                g_free_hints[bin] = i;
++            for (;;) {
++                if (free_max_size(root->free_left) >= need)
++                    root = root->free_left;
++                else if (root->size >= need)
++                    return root;
++                else
++                    root = root->free_right;
++            }
++        }
++        if (Blk *found = first_fit(root, need, align))
++            return found;
++        while (i != 1 && ((i & 1u) || g_free_sizes[i + 1] < need))
++            i >>= 1;
++        if (i == 1)
++            return nullptr;
++        ++i;
++    }
++}
++
++static Blk *free_first_fit(uint32_t need, uint32_t align) {
++    auto *other = free_first_indexed(need, align);
++    auto *recent = g_recent;
++    if (recent && recent->size >= need && (!other || recent->addr < other->addr)) {
++        uint32_t start = align_up(recent->addr, align);
++        if (start >= recent->addr && start - recent->addr <= recent->size - need)
++            return recent;
++    }
++    return other;
++}
++
+ bool free_index_valid(const Blk *n, uint64_t lower, uint64_t upper, size_t &count,
+                       uint32_t &max_size) {
+     if (!n) {
+@@ -659,7 +768,7 @@
+     g_held_bytes = 0;
+     g_free_site.clear();
+     g_live->clear();
+-    g_free_root = nullptr;
++    free_reset();
+     g_block_slots.clear();
+     g_block_live = g_block_tombs = 0;
+     while (g_block_head) {
+@@ -743,7 +852,7 @@
+     }
+     g_block_slots.clear();
+     g_block_live = g_block_tombs = 0;
+-    g_free_root = nullptr;
++    free_reset();
+     if (g_live) {
+         delete g_live;
+         g_live = nullptr;
+@@ -785,16 +894,27 @@
+         align = 16;
+     uint32_t need = align_up((size ? size : 1) + canary_pad(), 16);
+
+-    if (Blk *b = first_fit(g_free_root, need, align)) {
++    if (Blk *b = free_first_fit(need, align)) {
+         uint32_t start = b->addr, len = b->size;
+         uint32_t user = align_up(start, align);
+         uint32_t pad = user - start;
+         uint32_t tail = len - pad - need;
+-        Blk *at = b->prev;
+-        block_remove(b);
+-        if (pad)
++        // With no leading padding the start address is unchanged. Keep
++        // the block in its address hash slot and in the neighbour chain.
++        Blk *used_block;
++        if (pad) {
++            Blk *at = b->prev;
++            block_remove(b);
+             at = block_add(at, start, pad, 0, false);
+-        Blk *used_block = block_add(at, user, need, size, true);
++            used_block = block_add(at, user, need, size, true);
++        } else {
++            free_index_remove(b);
++            b->listed = false;
++            b->used = true;
++            b->size = need;
++            b->req = size;
++            used_block = b;
++        }
+         if (tail)
+             block_add(used_block, user + need, tail, 0, false);
+         if (zero)
+@@ -1051,9 +1171,32 @@
+         if (!b->used && b->listed)
+             ++free_count;
+     size_t indexed_count = 0;
+-    uint32_t indexed_max;
+-    if (!free_index_valid(g_free_root, 0, 1ull << 32, indexed_count, indexed_max))
+-        return "free index tree invariant failed";
++    if (g_recent) {
++        if (g_recent->used || !g_recent->listed || find_block(g_recent->addr) != g_recent)
++            return "free index recent invariant failed";
++        ++indexed_count;
++    }
++    for (unsigned bin = 0; bin < kFreeHints; ++bin) {
++        const unsigned leaf = g_free_hints[bin];
++        if (!leaf)
++            continue;
++        if (leaf < kFreeCapacity || leaf >= kFreeCapacity + kFreePages)
++            return "free index hint range failed";
++        for (unsigned i = kFreeCapacity; i < leaf; ++i)
++            if (g_free_sizes[i] >= (bin + 1) * 16)
++                return "free index hint skips a usable page";
++    }
++    for (unsigned p = 0; p < kFreePages; ++p) {
++        uint64_t begin = HEAP_BASE + (uint64_t(p) << kFreeShift);
++        uint32_t max_size;
++        if (!free_index_valid(g_free_roots[p], begin - 1, begin + (1ull << kFreeShift),
++                              indexed_count, max_size) ||
++            g_free_sizes[kFreeCapacity + p] != max_size)
++            return "free index page invariant failed";
++    }
++    for (unsigned i = 1; i < kFreeCapacity; ++i)
++        if (g_free_sizes[i] != std::max(g_free_sizes[2 * i], g_free_sizes[2 * i + 1]))
++            return "free index capacity invariant failed";
+     if (free_count != indexed_count) {
+         snprintf(buf, sizeof buf, "free index has %zu entries, the heap has %zu listed free blocks",
+                  indexed_count, free_count);

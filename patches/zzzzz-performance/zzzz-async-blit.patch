@@ -1,0 +1,55 @@
+--- a/graphics/d3d8-wgpu/src/d3d9/copy.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/copy.rs
+@@ -472,7 +472,10 @@
+                 },
+             ],
+         });
+-        gpu.record(|encoder, _| {
++        // A filtered StretchRect uses the same FIFO encoder as draws and
++        // raw copies. Move the owned views and pipeline into the job to
++        // avoid reclaiming the worker's encoder on the game thread.
++        gpu.record_async(move |encoder, _| {
+             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                 label: Some("d3d9-copy"),
+                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+--- a/dx/tests/d3d9_guest_tests.cpp
++++ b/dx/tests/d3d9_guest_tests.cpp
+@@ -444,6 +444,38 @@
+         test_sdk25(device);
+         printf("D3DX9_25 graphics: %d checks, %d failures\n", g_checks, g_failures);
+         return g_failures != 0;
++    }
++    {
++        const uint32_t out = sc(0x9a0), locked = sc(0x9b0);
++        auto target = [&](uint32_t size) {
++            wr32(out, 0);
++            check(!call_method(device, 28, {size, size, 21, 0, 0, 0, out, 0}),
++                  "create render target for asynchronous blit");
++            return rd32(out);
++        };
++        uint32_t src = target(2), dst = target(4);
++        wr32(out, 0);
++        check(!call_method(device, 36, {4, 4, 21, 2, out, 0}), "create readback for blit");
++        uint32_t readback = rd32(out);
++        if (!src || !dst || !readback)
++            return 1;
++        for (uint32_t filter : {1u, 2u}) {
++            const uint32_t color = filter == 1 ? 0xff2255aau : 0xffce6517u;
++            check(!call_method(device, 35, {src, 0, color}), "fill blit source");
++            check(!call_method(device, 34, {src, 0, dst, 0, filter}), "queue scaling blit");
++            check(!call_method(device, 35, {src, 0, 0xff000000}), "overwrite source after blit");
++            check(!call_method(device, 32, {dst, readback}), "read back scaled surface");
++            if (call_method(readback, 13, {locked, 0, 0x10}) != 0) {
++                check(false, "lock readback after blit");
++                return 1;
++            }
++            const uint32_t pitch = rd32(locked), bytes = rd32(locked+4);
++            check(bytes && pitch >= 16 && rd32(bytes) == color &&
++                  rd32(bytes + 3*pitch + 12) == color, "blit precedes source overwrite and readback");
++            check(!call_method(readback, 14), "unlock blit readback");
++        }
++        for (auto object : {readback, dst, src})
++            call_method(object, 2);
+     }
+     constexpr uint32_t invalid = 0x8876086c;
+     wr32(sc(0), 0xabcdef01);

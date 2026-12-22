@@ -1,0 +1,55 @@
+--- a/runtime/call_trace.cpp
++++ b/runtime/call_trace.cpp
+@@ -89,6 +89,7 @@
+     bool hero_lookup;
+     bool trace_action;
+     bool measurement_display;
++    bool shadow_resolution;
+     uint32_t index; // index into the owning table
+     const RecompModule *module;
+     char label[kLabelCap];
+@@ -387,6 +388,20 @@
+         trace_hero(c->r[R_EAX]);
+         return;
+     }
++    if (st->shadow_resolution) {
++        // Steam 41dc9109. The original constructor and detail setter share
++        // this allocator. +338 supplies both the packed colour texture and
++        // the D16 surface. Keep disabled / low-detail targets unchanged.
++        const uint32_t caller = read_stack(c->r[R_ESP], 0);
++        const uint32_t self = c->r[R_ECX];
++        if ((caller == 0x00b50500u || caller == 0x00b4fc35u) && self &&
++            gm_valid(self, 0x33c) && rd32(self + 0x338) == 1024) {
++            wr32(self + 0x338, 2048);
++        }
++        if (st->next) st->next(c, st->index);
++        else recomp_base_ptrs[st->index](c);
++        return;
++    }
+     if (st->measurement_display) {
+         // Steam 41dc9109: both CDisplayManager paths receive the original
+         // CCreateDeviceParameters. Set its requested mode before Fable copies
+@@ -686,7 +701,10 @@
+     const bool set_mode = strcmp(RECOMP_GAME_ID, "fable-tlc") == 0 && display && strcmp(display,"1") == 0;
+     const char *hero = getenv("FABLE_TRACE_HERO");
+     const bool trace_player = strcmp(RECOMP_GAME_ID, "fable-tlc") == 0 && hero && strcmp(hero, "1") == 0;
+-    if ((!spec || !*spec) && !pace && !set_mode && !trace_player)
++    const char *map_size = getenv("FABLE_SHADOW_SIZE");
++    const bool shadow_hd = strcmp(RECOMP_GAME_ID, "fable-tlc") == 0 &&
++                           map_size && strcmp(map_size, "2048") == 0;
++    if ((!spec || !*spec) && !pace && !set_mode && !trace_player && !shadow_hd)
+         return;
+     if (!RECOMP_CALL_HOOKS) {
+         fprintf(stderr, "[recomp] RECOMP_TRACE_CALLS ignored: this build has no call hooks "
+@@ -714,6 +732,11 @@
+             arm(nullptr, addr, "CDisplayManager 1080p measurement", nullptr, 0);
+             if (g_trace_count > slot) g_traces[slot].measurement_display = true;
+         }
++    }
++    if (shadow_hd) {
++        const uint32_t slot = g_trace_count;
++        arm(nullptr, 0x00b4f8e0u, "Fable shadow map allocation", nullptr, 0);
++        if (g_trace_count > slot) g_traces[slot].shadow_resolution = true;
+     }
+     const char *battle = getenv("FABLE_TRACE_BATTLE");
+     if (pace && battle && !strcmp(battle, "1")) {

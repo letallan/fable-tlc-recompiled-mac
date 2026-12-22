@@ -1,0 +1,10 @@
+format=recomp-code-map-v3
+status=complete
+program=msvcr71.dll
+executable_sha256=8094af5ee310714caebccaeee7769ffb08048503ba478b879edfef5f1a24fefe
+language=x86:LE:32:default
+image_base=7c340000
+functions=1759
+instructions=72878
+instruction_bytes=211774
+provenance=provisional-sweep

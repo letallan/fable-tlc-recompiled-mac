@@ -1,0 +1,30 @@
+Fable TLC Recompiler 0.1.0 Preview 3
+Apple Silicon · macOS
+
+1. Have an unmodified English Steam copy of Fable: The Lost Chapters ready.
+2. Install Apple Command Line Tools if needed (xcode-select --install).
+3. Open Fable TLC Installer.app, choose the folder containing Fable.exe and
+   data, then choose a separate installation folder. Allow about 15 GB free.
+4. Choose Install Fable. After compilation, select Open Fable, then Play.
+
+The game is compiled locally from your own copy. Keep the two installed
+applications, Game Data and .recomp-toolkit together. Back up your saves
+before updating. This preview is ad hoc signed and has no Apple notarization.
+Check the source of the archive and verify SHA256SUMS before use.
+
+See Source/README.md and Source/installer/PLAYER.md for controls,
+language packs, saves and optional MetalFX settings. The project code is
+MIT licensed. See Source/LICENSE and Source/THIRD_PARTY.md.
+
+Установка
+
+1. Подготовьте английскую Steam-копию Fable: The Lost Chapters без изменений.
+2. При необходимости установите Apple Command Line Tools (xcode-select --install).
+3. Откройте Fable TLC Installer.app, выберите папку с Fable.exe и data,
+   затем отдельную папку назначения. Желательно около 15 ГБ свободного места.
+4. Нажмите «Установить Fable». После сборки выберите «Открыть Fable», затем «Играть».
+
+Установщик подписан локально и не проходил нотарификацию Apple. Проверьте
+источник архива и его контрольную сумму. Сохраните резервную копию своих
+сохранений перед обновлением. Подробности в Source/README.ru.md
+и Source/installer/PLAYER.md. Файлы игры и переводы в комплект не входят.

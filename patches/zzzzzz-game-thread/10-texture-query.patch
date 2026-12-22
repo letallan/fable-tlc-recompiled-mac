@@ -1,0 +1,30 @@
+--- a/dx/d3d9.cpp
++++ b/dx/d3d9.cpp
+@@ -5992,6 +5992,27 @@
+     com_ret(c, resource.level_count);
+ }
+
++// Called only by the guarded level-zero calculation in the Steam AOT.
++// No allocation, callbacks or guest scheduling while the descriptor is live.
++extern "C" const uint32_t *fable_cached_surface0(uint32_t texture, uint32_t trampoline) {
++    if (texture < GUEST_HEAP_BASE || !gm_valid(texture, COM_VIEW_SIZE) ||
++        rd32(texture + COM_OFF_magic) != COM_MAGIC)
++        return nullptr;
++    const uint32_t vtable = rd32(texture);
++    if (vtable < GUEST_HEAP_BASE || !gm_valid(vtable, 0x48) ||
++        rd32(vtable + 0x44) != trampoline)
++        return nullptr;
++    auto *tex = com_get(rd32(texture + COM_OFF_obj));
++    if (!tex || tex->kind != K_D3D9TEXTURE || !tex->d3d9_resource)
++        return nullptr;
++    const auto &levels = tex->d3d9_resource->levels;
++    if (!levels || !(levels->valid & 1))
++        return nullptr;
++    const auto &words = levels->desc[0];
++    // Tex_GetLevelDesc clears MultiSampleType and MultiSampleQuality.
++    return words[4] || words[5] ? nullptr : words.data();
++}
++
+ // (this, Level, pDesc): the same D3DSURFACE_DESC a surface describes itself
+ // with, for the level the texture was created at.
+ void Tex_GetLevelDesc(X86 *c) {

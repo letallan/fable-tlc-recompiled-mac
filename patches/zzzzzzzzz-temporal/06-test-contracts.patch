@@ -1,0 +1,267 @@
+--- a/runtime/tests/runtime_tests.cpp
++++ b/runtime/tests/runtime_tests.cpp
+@@ -29,6 +29,7 @@
+ #include <set>
+ #include <string>
+ #include <thread>
++#include <atomic>
+ #include <vector>
+
+ static int g_checks = 0, g_failures = 0, g_skips = 0;
+@@ -870,7 +871,7 @@
+ // it refuses matters as much as what it keeps: the next pass hands every
+ // recorded address to the translator as an entry point, and one the translator
+ // refuses ends discovery there.
+-static void test_discovery_recorder() {
++static void test_discovery_recorder(const char *output = nullptr) {
+     uint32_t code = 0, data = 0;
+     for (const SectionInfo &sec : loader_sections()) {
+         bool exec = (sec.characteristics & 0x20000000u) != 0;
+@@ -882,16 +883,28 @@
+     if (!check(code != 0, "the image has a code section"))
+         return;
+
+-    char dir[512];
+-    snprintf(dir, sizeof dir, "%s/recomp-discovery-XXXXXX", os_temp_dir());
+-    if (!check(os_mkdtemp(dir) == 0, "created a discovery directory"))
++    if (!output) {
++        check(discovery_count() == 0, "nothing is recorded before RECOMP_DISCOVERY names a file");
++        discovery_note("call", code, 0x00401000);
++        check(discovery_count() == 0, "and nothing is recorded while it is unset");
++        // The shipping runtime caches the discovery path at first use.
++        // Exercise the enabled state in a new process with the same code.
++        char dir[512], exe[4096];
++        snprintf(dir, sizeof dir, "%s/recomp-discovery-XXXXXX", os_temp_dir());
++        if (!check(os_mkdtemp(dir) == 0 && os_exe_path(exe, sizeof exe) == 0,
++                   "prepared a separate discovery run"))
++            return;
++        const std::string file = std::string(dir) + "/discovered.txt";
++        const char *args[] = {exe, "--child-discovery", file.c_str(), nullptr};
++        int64_t pid = 0;
++        int status = -1;
++        check(os_spawn(args, &pid) == 0 && os_wait(pid, &status) == 0 && status == 0,
++              "enabled discovery child passed (status %d)", status);
++        remove_tree(dir);
+         return;
+-    std::string file = std::string(dir) + "/discovered.txt";
+-    check(discovery_count() == 0, "nothing is recorded before RECOMP_DISCOVERY names a file");
+-    discovery_note("call", code, 0x00401000);
+-    check(discovery_count() == 0, "and nothing is recorded while it is unset");
+-
+-    os_setenv("RECOMP_DISCOVERY", file.c_str());
++    }
++    const std::string file(output);
++    check(discovery_enabled(), "the child picked up its discovery path");
+     discovery_note("call", 0, 0x00401000);
+     check(discovery_count() == 0, "a call through a pointer the guest never filled in is not code");
+     discovery_note("call", IMAGE_BASE - 0x1000, 0x00401000);
+@@ -929,8 +942,7 @@
+                   sec.name.c_str());
+         }
+     }
+-    os_unsetenv("RECOMP_DISCOVERY");
+-    remove_tree(dir);
++    // Keep the output path valid for the normal exit flush.
+ }
+
+ static bool test_heap_reallocations() {
+@@ -2598,8 +2610,27 @@
+     check(call_import(c, "USER32.dll", "GetAsyncKeyState", {0x41}) == 0x8000,
+           "GetAsyncKeyState sees the host key");
+     host_set_key_state(0x41, false);
+-    // A message box nobody can click is answered with the default button of the
+-    // set the caller asked for, never with a button that set does not contain.
++    check(call_import(c, "USER32.dll", "MessageBoxA", {0, put_str("t"), put_str("c"), 0}) == 0 &&
++              get_last_error() == 1400,
++          "a missing presenter reports failure without choosing for the player");
++    // Run the real message service with a test-only presenter. Pick by the
++    // default flag, independently of the expected Win32 reply below.
++    host_set_message_box_presenter([](const HostMessageBoxRequest *request, uint32_t *button) {
++        for (uint32_t i = 0; i < request->button_count; ++i) {
++            if (request->buttons[i].flags & HOST_MESSAGEBOX_BUTTON_DEFAULT) {
++                *button = request->buttons[i].id;
++                return 0;
++            }
++        }
++        return -1;
++    });
++    std::atomic<bool> stop_boxes{false};
++    std::thread boxes([&] {
++        while (!stop_boxes.load()) {
++            host_message_box_service();
++            os_sleep_us(250);
++        }
++    });
+     check(call_import(c, "USER32.dll", "MessageBoxA",
+                       {0, put_str("text"), put_str("caption"), 0}) == 1,
+           "MessageBoxA(MB_OK) returns IDOK");
+@@ -2613,6 +2644,10 @@
+     check(call_import(c, "USER32.dll", "MessageBoxA", {0, put_str("t"), put_str("c"), 1 | 0x100}) ==
+               2,
+           "MB_OKCANCEL | MB_DEFBUTTON2 returns IDCANCEL");
++    stop_boxes = true;
++    boxes.join();
++    host_set_message_box_presenter(nullptr);
++    check(!host_message_box_pending(), "all test dialogs were serviced");
+ }
+
+ // A window procedure that answers WM_PAINT the way a real one does: BeginPaint
+@@ -3932,8 +3967,8 @@
+     for (uint32_t type : {1u, 2u})
+         check(call_import(c, "USER32.dll", "LoadImageA",
+                           {0, put_str("missing-image.ico"), type, 0, 0, 0x10}) == 0 &&
+-                  get_last_error() == 120,
+-              "unsupported file icon/cursor never returns a fabricated handle");
++                  get_last_error() == (type == 1 ? 120u : 2u),
++              "file icons are unsupported and missing cursor files report FILE_NOT_FOUND");
+ }
+
+ static void test_startup_apis(X86 *c) {
+@@ -4007,9 +4042,13 @@
+                   ((cpuid.r[R_EDX] >> 4) & 1),
+           "feature API agrees with actual CPUID bits");
+     check(call_import(c, "KERNEL32.dll", "IsProcessorFeaturePresent", {3}) == 1 &&
+-              call_import(c, "KERNEL32.dll", "IsProcessorFeaturePresent", {6}) == 0 &&
++              ((cpuid.r[R_EDX] >> 23) & 1) == 1 &&
++              call_import(c, "KERNEL32.dll", "IsProcessorFeaturePresent", {6}) ==
++                  ((cpuid.r[R_EDX] >> 25) & 1) &&
++              call_import(c, "KERNEL32.dll", "IsProcessorFeaturePresent", {10}) ==
++                  ((cpuid.r[R_EDX] >> 26) & 1) &&
+               call_import(c, "KERNEL32.dll", "IsProcessorFeaturePresent", {0x7fffffff}) == 0,
+-          "MMX is present; SSE and unknown feature codes are absent");
++          "MMX, SSE and SSE2 match CPUID and unknown feature codes are absent");
+     check(call_import(c, "USER32.dll", "LoadImageA", {0, 0, 1, 16, 16, 0}) == 0x00029001,
+           "LoadImageA(IMAGE_ICON) without an instance gives the shared icon handle");
+     check(call_import(c, "USER32.dll", "LoadImageA", {0, 0, 2, 0, 0, 0}) == 0x0002a000,
+@@ -4156,9 +4195,14 @@
+     // save. A shim that appended a second copy, ignored the write, or moved
+     // the value would make the loader pair the wrong data with the name.
+     uint32_t ophk = scratch_block(4);
+-    check(call_import(c, "ADVAPI32.dll", "RegOpenKeyExA", {0x80000002u, sub, 0, 0x20019, ophk}) ==
+-              0,
+-          "reopen the key for the overwrite");
++    check(call_import(c, "ADVAPI32.dll", "RegOpenKeyExA", {0x80000002u, sub, 0, 0x20019, ophk}) == 0,
++          "open read-only for the negative overwrite test");
++    wr32(ddata, 42);
++    check(call_import(c, "ADVAPI32.dll", "RegSetValueExA", {rd32(ophk), dname, 0, 4, ddata, 4}) == 5,
++          "a read-only handle rejects RegSetValueExA");
++    check(call_import(c, "ADVAPI32.dll", "RegCloseKey", {rd32(ophk)}) == 0, "close read-only key");
++    check(call_import(c, "ADVAPI32.dll", "RegOpenKeyExA", {0x80000002u, sub, 0, 0x2001b, ophk}) == 0,
++          "reopen the key with KEY_SET_VALUE for the overwrite");
+     uint32_t ohk = rd32(ophk);
+     wr32(ddata, 42);
+     check(call_import(c, "ADVAPI32.dll", "RegSetValueExA", {ohk, dname, 0, 4, ddata, 4}) == 0,
+@@ -5957,7 +6001,8 @@
+     check(call_condition_mask(&c, 0x8000000000001234ull, 0x80, 5) ==
+               (0x8000000000001234ull | (5ull << 21)),
+           "VerSetConditionMask preserves EDX:EAX and the three-bit condition field");
+-    check(call_import(&c, "KERNEL32.dll", "GetCurrentProcessId", {}) == 1, "GetCurrentProcessId");
++    check(os_process_id() > 0 && call_import(&c, "KERNEL32.dll", "GetCurrentProcessId", {}) ==
++              uint32_t(os_process_id()), "GetCurrentProcessId returns this process");
+     check(call_import(&c, "KERNEL32.dll", "IsDebuggerPresent", {}) == 0 &&
+               call_import(&c, "KERNEL32.dll", "SwitchToThread", {}) == 0,
+           "debugger and switch probes");
+@@ -6313,8 +6358,8 @@
+     uint32_t s = 0x00320000, out = s + 0x800;
+     gm_put_wstr(s, "Software\\RecompWideTest", 128);
+     check(call_import(&c, "ADVAPI32.dll", "RegCreateKeyExW",
+-                      {0x80000001u, s, 0, 0, 0, 0, 0, out, 0}) == 0,
+-          "create wide registry fixture");
++                      {0x80000001u, s, 0, 0, 0, 0x2001f, 0, out, 0}) == 0,
++          "create wide registry fixture with read/write access");
+     uint32_t h = rd32(out);
+     gm_put_wstr(s + 256, "Unicode", 64);
+     gm_put_wstr(s + 512, "café\U0001f600", 64);
+@@ -8038,6 +8083,15 @@
+ }
+
+ int main(int argc, char **argv) {
++    if (argc == 3 && !strcmp(argv[1], "--child-discovery")) {
++        os_setenv("RECOMP_DISCOVERY", argv[2]);
++        mem_init();
++        imports_init();
++        if (!loader_load(nullptr))
++            return 3;
++        test_discovery_recorder(argv[2]);
++        return g_failures ? 1 : 0;
++    }
+     if (argc == 4 && !strcmp(argv[1], "--child-import-diagnostic")) {
+         if (!freopen(argv[3], "w", stderr))
+             return 2;
+--- a/mods/native/replay.cpp
++++ b/mods/native/replay.cpp
+@@ -6,6 +6,8 @@
+ #include "../../runtime/memory.h"
+ #include <algorithm>
+ #include <cstring>
++#include <cstdlib>
++#include <memory>
+ #include <cstdio>
+ #include <set>
+ #include <stdexcept>
+@@ -33,7 +35,11 @@
+                                  std::to_string(position_));
+ }
+ std::string validate(const Capture &c) {
+-    if (!c.arena_size || c.arena_size > 512u * 1024 * 1024 || !c.page_size ||
++    // Fable's modules live in a 2 GiB guest arena. Larger-than-legacy
++    // captures must match the configured guest exactly. Preserve the old
++    // upper bound for all other geometries and the page/call limits below.
++    constexpr uint32_t legacy = 512u * 1024 * 1024;
++    if (!c.arena_size || (c.arena_size > legacy && c.arena_size != GUEST_SIZE) || !c.page_size ||
+         (c.page_size & (c.page_size - 1)) || c.arena_size % c.page_size)
+         return "invalid arena/page geometry";
+     if (c.entry.size != sizeof(pop_cpu_v1) || c.exit.size != sizeof(pop_cpu_v1))
+@@ -127,12 +133,17 @@
+     if (!candidate)
+         return "missing candidate";
+     try {
+-        std::vector<uint8_t> arena(c.arena_size);
++        // calloc provides zero pages on demand on macOS. Avoid dirtying a
++        // multi-gigabyte arena just to replay a handful of captured pages.
++        std::unique_ptr<uint8_t[], decltype(&std::free)> storage(
++            static_cast<uint8_t *>(std::calloc(c.arena_size, 1)), &std::free);
++        if (!storage) return "could not allocate replay arena";
++        auto *arena = storage.get();
+         for (const auto &p : c.pages)
+-            std::copy(p.entry.begin(), p.entry.end(), arena.begin() + p.address);
++            std::copy(p.entry.begin(), p.entry.end(), arena + p.address);
+         pop_cpu_v1 cpu = c.entry;
+         Seams seams(c.calls);
+-        candidate(cpu, arena.data(), arena.size(), seams);
++        candidate(cpu, arena, c.arena_size, seams);
+         seams.finish();
+         error = compare_cpu(c.exit, cpu, c.live_flags);
+         if (!error.empty())
+@@ -157,10 +168,10 @@
+         // Catch nonzero final bytes outside the corpus too. This cannot detect
+         // unseen reads or stores of zero; acquisition still requires fault tracking.
+         for (const auto *p : sorted)
+-            std::fill(arena.begin() + p->address, arena.begin() + p->address + c.page_size, 0);
+-        auto extra = std::find_if(arena.begin(), arena.end(), [](uint8_t v) { return v != 0; });
+-        if (extra != arena.end())
+-            return "write outside captured pages at " + std::to_string(extra - arena.begin());
++            std::fill_n(arena + p->address, c.page_size, 0);
++        auto extra = std::find_if(arena, arena + c.arena_size, [](uint8_t v) { return v != 0; });
++        if (extra != arena + c.arena_size)
++            return "write outside captured pages at " + std::to_string(extra - arena);
+         return {};
+     } catch (const std::exception &e) {
+         return e.what();
+--- a/mods/tests/replay_tests_bridge.cpp
++++ b/mods/tests/replay_tests_bridge.cpp
+@@ -410,6 +410,14 @@
+     MOD_CHECK(load_edited_corpus(path, text) == "a page address exceeds the 32-bit unsigned range");
+ }
+
++MOD_TEST_SUITE(replay_loader_checks_nonmatching_large_arena) {
++    auto [path, text] = loader_rule_corpus("loader_large_arena");
++    const auto key = std::string("\"arena_size\": ");
++    constexpr uint32_t other = GUEST_SIZE == 0x40000000u ? 0x60000000u : 0x40000000u;
++    replace_loader_text(text, key + std::to_string(GUEST_SIZE), key + std::to_string(other));
++    MOD_CHECK(load_edited_corpus(path, text) == "invalid arena/page geometry");
++}
++
+ MOD_TEST_SUITE(replay_loader_rejects_oversized_geometry) {
+     auto [path, text] = loader_rule_corpus("loader_geometry_range");
+     for (const auto &[key, value] :

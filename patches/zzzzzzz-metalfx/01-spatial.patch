@@ -1,0 +1,315 @@
+--- a/host/gpu/CMakeLists.txt
++++ b/host/gpu/CMakeLists.txt
+@@ -20,7 +20,8 @@
+   target_compile_options(gpu_backend PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+   target_link_libraries(gpu_backend PUBLIC "-framework QuartzCore" "-framework Foundation")
+   if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+-    target_link_libraries(gpu_backend PUBLIC "-framework AppKit")
++    target_link_libraries(gpu_backend PUBLIC "-framework AppKit" "-framework MetalFX" "-framework Metal")
++    target_include_directories(gpu_backend PRIVATE "${RECOMP_GAME_DIR}/native")
+   endif()
+ else()
+   target_sources(gpu_backend PRIVATE wgpu_surface.cpp)
+--- a/host/Info.plist.in
++++ b/host/Info.plist.in
+@@ -22,6 +22,8 @@
+     <string>@CMAKE_OSX_DEPLOYMENT_TARGET@</string>
+     <key>LSApplicationCategoryType</key>
+     <string>public.app-category.role-playing-games</string>
++    <key>FableMetalFXVersion</key>
++    <integer>1</integer>
+     <key>LSSupportsGameMode</key>
+     <true/>
+     <key>NSHighResolutionCapable</key>
+--- a/host/gpu/wgpu_surface.mm
++++ b/host/gpu/wgpu_surface.mm
+@@ -7,6 +7,7 @@
+ #include <unordered_map>
+ #if TARGET_OS_OSX
+ #include "fable_pacing_layer.h"
++#include "fable_fx.h"
+ #endif
+
+ #if TARGET_OS_OSX
+@@ -110,6 +111,7 @@
+     }
+ #if TARGET_OS_OSX
+     fable_observe_surface();
++    fable_fx::install();
+ #endif
+     std::lock_guard lock(surface_mutex);
+     WindowSurface entry{};
+--- a/host/gpu/gpu.h
++++ b/host/gpu/gpu.h
+@@ -143,6 +143,7 @@
+     uint64_t texture;
+     double rect[4], uv[4];
+     uint32_t blend, filter;
++    uint32_t legacy = 0;
+ };
+
+ // Pending: begun or committed and not yet finished. Unknown ids read as Completed.
+--- a/graphics/d3d8-wgpu/include/host_gpu.h
++++ b/graphics/d3d8-wgpu/include/host_gpu.h
+@@ -16,7 +16,7 @@
+ typedef struct HostGpuCompositionDraw {
+     uint64_t texture;
+     double rect[4], uv[4];
+-    uint32_t blend, filter;
++    uint32_t blend, filter, legacy;
+ } HostGpuCompositionDraw;
+ uint8_t host_gpu_compose_plan(HostGpu *, uint64_t command, uint64_t target, int32_t width,
+                               int32_t height, const HostGpuCompositionDraw *, size_t count);
+--- a/host/gpu/wgpu_device.cpp
++++ b/host/gpu/wgpu_device.cpp
+@@ -45,6 +45,7 @@
+             std::copy(draws[i].uv, draws[i].uv + 4, command.uv);
+             command.blend = draws[i].blend;
+             command.filter = draws[i].filter;
++            command.legacy = draws[i].legacy;
+             commands.push_back(command);
+         }
+         if (!host_gpu_compose_plan(gpu_, cb.id, target.id, w, h, commands.data(), count)) {
+--- a/host/compositor.cpp
++++ b/host/compositor.cpp
+@@ -274,7 +274,8 @@
+                                 {command.uv.x, command.uv.y, command.uv.w, command.uv.h},
+                                 command.blend,
+                                 uint32_t(texture == in->settings_page ? gpu::Filter::Nearest
+-                                                                      : in->presentation_filter)});
++                                                                      : in->presentation_filter),
++                                uint32_t(command.source == RC_LEGACY)});
+     }
+     if (!device->compose_plan(cb, out, in->drawable_w, in->drawable_h, commands.data(),
+                               commands.size())) {
+--- a/graphics/d3d8-wgpu/src/host_gpu/render.rs
++++ b/graphics/d3d8-wgpu/src/host_gpu/render.rs
+@@ -110,6 +110,8 @@
+     variants: HashMap<u64, wgpu::RenderPipeline>,
+ }
+ pub(super) struct Cache {
++    #[cfg(target_os = "macos")]
++    spatial: Option<wgpu::Texture>,
+     compositors: HashMap<wgpu::TextureFormat, recomp_compositor::gpu::GpuCompositor>,
+     families: HashMap<u64, Family>,
+     computes: HashMap<u64, (String, wgpu::ComputePipeline)>,
+@@ -135,6 +137,8 @@
+             view_formats: &[],
+         });
+         Self {
++            #[cfg(target_os = "macos")]
++            spatial: None,
+             compositors: HashMap::new(),
+             families: HashMap::new(),
+             computes: HashMap::new(),
+@@ -796,7 +800,104 @@
+     uv: recomp_compositor::Rect,
+     blend: u32,
+     filter: u32,
+-}
++    legacy: u32,
++}
++
++#[cfg(target_os = "macos")]
++mod fable_fx {
++    use super::*;
++    use std::sync::OnceLock;
++    type Spatial = extern "C" fn(*const c_void, *const c_void, *const c_void) -> u32;
++    static SPATIAL: OnceLock<(u32, Spatial)> = OnceLock::new();
++
++    #[unsafe(no_mangle)]
++    pub extern "C" fn recomp_fable_set_spatial(limit: u32, callback: Spatial) {
++        let _ = SPATIAL.set((limit, callback));
++    }
++
++    pub(super) fn scale(
++        device: &wgpu::Device,
++        command: &mut commands::Command,
++        cache: &mut Option<wgpu::Texture>,
++        source: &wgpu::Texture,
++        draw: &CompositionDraw,
++    ) -> Option<wgpu::TextureView> {
++        use wgpu::hal::api::Metal;
++        let &(limit, encode) = SPATIAL.get()?;
++        if draw.blend != 0 || draw.uv.x != 0. || draw.uv.y != 0. ||
++           draw.uv.w != 1. || draw.uv.h != 1. || source.sample_count() != 1 ||
++           !matches!(source.format(), wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm) {
++            return None;
++        }
++        let max_edge = device.limits().max_texture_dimension_2d;
++        let size = |src: u32, dst: f64| {
++            let max = if limit == 0 { max_edge } else { max_edge.min(src.saturating_mul(limit) / 100) };
++            (dst.round() as u32).min(max)
++        };
++        let w = size(source.width(), draw.rect.w);
++        let h = size(source.height(), draw.rect.h);
++        if w <= source.width() || h <= source.height() {
++            return None;
++        }
++        // The intermediate is sampled immediately in the same queue, before
++        // another frame can overwrite it. Keep the final destination and UVs.
++        let renew = cache.as_ref().is_none_or(|t| t.width() != w || t.height() != h);
++        if renew {
++            *cache = Some(device.create_texture(&wgpu::TextureDescriptor {
++                label: Some("Fable MetalFX spatial"),
++                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
++                mip_level_count: 1, sample_count: 1,
++                dimension: wgpu::TextureDimension::D2,
++                format: wgpu::TextureFormat::Rgba8Unorm,
++                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING |
++                       wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
++                view_formats: &[],
++            }));
++        }
++        let output = cache.as_ref()?;
++        let view = output.create_view(&Default::default());
++        if renew {
++            // Track initialization inside wgpu before foreign Metal writes.
++            drop(command.encoder.as_mut()?.begin_render_pass(&wgpu::RenderPassDescriptor {
++                label: Some("initialize MetalFX intermediate"),
++                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
++                    view: &view, resolve_target: None, depth_slice: None,
++                    ops: wgpu::Operations {
++                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store,
++                    },
++                })],
++                ..Default::default()
++            }));
++        }
++        // wgpu 30 disallows raw and ordinary recording on the same encoder.
++        // Submit all three command buffers in order, in one queue operation.
++        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
++            label: Some("MetalFX spatial"),
++        });
++        // SAFETY: handles belong to the same Metal device and are used only
++        // within this encoder callback. wgpu closes and submits the command.
++        let success = unsafe {
++            let input = source.as_hal::<Metal>()?;
++            let result = output.as_hal::<Metal>()?;
++            encoder.as_hal_mut::<Metal, _, _>(|hal| {
++                let cmd = hal?.raw_command_buffer()?;
++                Some(encode(
++                    cmd as *const _ as *const c_void,
++                    input.raw_handle() as *const _ as *const c_void,
++                    result.raw_handle() as *const _ as *const c_void,
++                ))
++            })?
++        };
++        if success == 0 { return None }
++        let after = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
++            label: Some("post MetalFX"),
++        });
++        command.before.push(command.encoder.replace(after)?.finish());
++        command.before.push(encoder.finish());
++        Some(view)
++    }
++}
++
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn host_gpu_compose_plan(
+     g: *mut HostGpu,
+@@ -841,8 +942,17 @@
+                 .textures
+                 .get(&d.texture)
+                 .expect("host GPU composition texture");
++            #[cfg(target_os = "macos")]
++            let scaled = if i == 0 && d.legacy != 0 {
++                fable_fx::scale(
++                    &g.context.device, c,
++                    &mut s.render.spatial, &texture.texture, d,
++                )
++            } else { None };
++            #[cfg(not(target_os = "macos"))]
++            let scaled: Option<wgpu::TextureView> = None;
+             views.push((
+-                texture.texture.create_view(&Default::default()),
++                scaled.unwrap_or_else(|| texture.texture.create_view(&Default::default())),
+                 match d.filter {
+                     0 => wgpu::FilterMode::Nearest,
+                     1 => wgpu::FilterMode::Linear,
+--- a/graphics/d3d8-wgpu/src/host_gpu/commands.rs
++++ b/graphics/d3d8-wgpu/src/host_gpu/commands.rs
+@@ -3,6 +3,7 @@
+ use std::sync::atomic::{AtomicI32, Ordering};
+ pub(super) struct Command {
+     pub encoder: Option<wgpu::CommandEncoder>,
++    pub before: Vec<wgpu::CommandBuffer>,
+     pub render: render::Recording,
+     pub status: Arc<AtomicI32>,
+     pub callbacks: Vec<(extern "C" fn(*mut c_void, i32, f64), usize)>,
+@@ -46,6 +47,7 @@
+             id,
+             Command {
+                 encoder: Some(encoder),
++                before: Vec::new(),
+                 render: render::Recording::default(),
+                 status: Arc::new(AtomicI32::new(2)),
+                 callbacks: Vec::new(),
+@@ -157,7 +159,7 @@
+         let Some(g) = (unsafe { gpu.as_ref() }) else {
+             return;
+         };
+-        let (encoder, status, callbacks, presents, delivered) = {
++        let (encoder, mut before, status, callbacks, presents, delivered) = {
+             let mut s = g.state.lock().unwrap();
+             let Some(c) = s.commands.get_mut(&cb) else {
+                 report("commit command");
+@@ -170,6 +172,7 @@
+             };
+             (
+                 encoder,
++                std::mem::take(&mut c.before),
+                 Arc::clone(&c.status),
+                 std::mem::take(&mut c.callbacks),
+                 std::mem::take(&mut c.presents),
+@@ -178,7 +181,12 @@
+         };
+         let lost = g.context.loss.is_lost();
+         if !lost {
+-            g.queue_owner.submit(encoder.finish());
++            if before.is_empty() {
++                g.queue_owner.submit(encoder.finish());
++            } else {
++                before.push(encoder.finish());
++                g.queue_owner.submit_batch(before);
++            }
+         }
+         let mut presented = Vec::new();
+         for present in presents {
+--- a/graphics/d3d8-wgpu/src/kit.rs
++++ b/graphics/d3d8-wgpu/src/kit.rs
+@@ -56,6 +56,9 @@
+     pub(crate) fn submit(&self, command: wgpu::CommandBuffer) {
+         self.0.submit_after_d3d9(command)
+     }
++    pub(crate) fn submit_batch(&self, batch: Vec<wgpu::CommandBuffer>) {
++        self.0.submit_batch_after_d3d9(batch)
++    }
+ }
+
+ #[unsafe(no_mangle)]
+--- a/graphics/d3d8-wgpu/src/backend/mod.rs
++++ b/graphics/d3d8-wgpu/src/backend/mod.rs
+@@ -217,13 +217,20 @@
+
+     /// Submit behind all queued D3D9 work, waiting for it without blocking D3D9 recording.
+     pub fn submit_after_d3d9(&self, command: wgpu::CommandBuffer) {
++        self.submit_batch_after_d3d9([command]);
++    }
++
++    pub(crate) fn submit_batch_after_d3d9(
++        &self,
++        commands: impl IntoIterator<Item = wgpu::CommandBuffer> + Send + 'static,
++    ) {
+         let Some(work) = self.d3d9_pending.get() else {
+-            recomp_gpu::surface_sync::submit(&self.queue, [command]);
++            recomp_gpu::surface_sync::submit(&self.queue, commands);
+             return;
+         };
+         let (done, wait) = std::sync::mpsc::channel();
+         work.lock().unwrap().submit_then(Box::new(move |queue| {
+-            recomp_gpu::surface_sync::submit(queue, [command]);
++            recomp_gpu::surface_sync::submit(queue, commands);
+             let _ = done.send(());
+         }));
+         let _ = wait.recv();

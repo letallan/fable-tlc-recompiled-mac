@@ -1,0 +1,91 @@
+--- a/tools/install_jobs.py
++++ b/tools/install_jobs.py
+@@ -559,6 +559,42 @@
+             retained_bytes += size
+
+
++def _clone_payload_file(source_fd, dst, size):
++    """Use an independent copy-on-write file on the same macOS volume."""
++    if size < HASH_CHUNK or platform.system() != "Darwin":
++        return False
++    import ctypes
++    import errno
++
++    try:
++        clone = ctypes.CDLL(None, use_errno=True).fclonefileat
++    except (AttributeError, OSError):
++        return False
++    clone.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
++    clone.restype = ctypes.c_int
++    parent = os.open(dst.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
++    try:
++        # Source identity was checked on this exact descriptor. The kernel
++        # creates the destination exclusively and assigns it to this user.
++        clone_noownercopy = 0x0002
++        if clone(source_fd, parent, os.fsencode(dst.name), clone_noownercopy):
++            error = ctypes.get_errno()
++            if error in (errno.EXDEV, errno.ENOTSUP, errno.ENOSYS, errno.EINVAL,
++                         errno.EPERM, errno.EACCES, errno.ENOTTY):
++                return False
++            raise OSError(error, os.strerror(error), str(dst))
++        fd = os.open(dst.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
++        try:
++            if os.fstat(fd).st_size != size:
++                raise JobError("source_changed", "A game file changed while it was being copied.")
++            os.fsync(fd)
++        finally:
++            os.close(fd)
++    finally:
++        os.close(parent)
++    return True
++
++
+ def copy_payload(source, destination, cancel=None, expected_bytes=None, exclude_paths=None, progress=None):
+     source = Path(source).resolve(strict=True)
+     destination = Path(destination)
+@@ -602,25 +638,33 @@
+                 if before.st_size > MAX_PAYLOAD_BYTES or total + before.st_size > MAX_PAYLOAD_BYTES:
+                     raise JobError("payload_size_limit", "The staged game copy exceeds its size limit.")
+                 file_bytes = 0
+-                with src.open("rb") as input_stream, dst.open("xb") as output_stream:
++                with src.open("rb") as input_stream:
+                     opened = os.fstat(input_stream.fileno())
+                     if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+                         raise JobError("source_changed", "A game file changed while it was being copied.", details={"path": str(src)})
+-                    while True:
++                    if _clone_payload_file(input_stream.fileno(), dst, before.st_size):
++                        file_bytes = before.st_size
+                         if cancel:
+                             cancel()
+-                        remaining = MAX_PAYLOAD_BYTES - total - file_bytes
+-                        chunk = input_stream.read(min(HASH_CHUNK, remaining + 1))
+-                        if not chunk:
+-                            break
+-                        file_bytes += len(chunk)
+-                        if total + file_bytes > MAX_PAYLOAD_BYTES:
+-                            raise JobError("payload_size_limit", "The staged game copy exceeds its size limit.")
+-                        output_stream.write(chunk)
+                         if progress:
+                             progress(total + file_bytes, relative)
+-                    output_stream.flush()
+-                    os.fsync(output_stream.fileno())
++                    else:
++                        with dst.open("xb") as output_stream:
++                            while True:
++                                if cancel:
++                                    cancel()
++                                remaining = MAX_PAYLOAD_BYTES - total - file_bytes
++                                chunk = input_stream.read(min(HASH_CHUNK, remaining + 1))
++                                if not chunk:
++                                    break
++                                file_bytes += len(chunk)
++                                if total + file_bytes > MAX_PAYLOAD_BYTES:
++                                    raise JobError("payload_size_limit", "The staged game copy exceeds its size limit.")
++                                output_stream.write(chunk)
++                                if progress:
++                                    progress(total + file_bytes, relative)
++                            output_stream.flush()
++                            os.fsync(output_stream.fileno())
+                 after = src.stat()
+                 if file_bytes != before.st_size or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+                         after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):

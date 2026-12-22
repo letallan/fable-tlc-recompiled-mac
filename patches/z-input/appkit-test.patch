@@ -1,0 +1,12 @@
+--- a/host/CMakeLists.txt
++++ b/host/CMakeLists.txt
+@@ -253,6 +253,9 @@
+   if(APPLE AND NOT IOS AND EXISTS "${RECOMP_GAME_DIR}/native/dialog_macos.mm")
+     target_sources(recomp_app PRIVATE "${RECOMP_GAME_DIR}/native/dialog_macos.mm")
+     target_link_libraries(recomp_app PRIVATE "-framework AppKit")
++    if("$ENV{FABLE_BUILD_MIDDLE_TEST}" STREQUAL "1")
++      target_sources(recomp_app PRIVATE "${RECOMP_GAME_DIR}/tools/tests/middle_appkit.mm")
++    endif()
+   endif()
+   set_target_properties(recomp_app PROPERTIES OUTPUT_NAME ${RECOMP_APP_NAME})
+   if(APPLE AND NOT IOS)

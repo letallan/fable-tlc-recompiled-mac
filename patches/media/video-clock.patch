@@ -1,0 +1,37 @@
+--- a/dx/dshow.cpp
++++ b/dx/dshow.cpp
+@@ -1955,7 +1955,7 @@
+     }
+ }
+ 
+-// One tick: deliver every frame whose PTS is due, keep the channel fed, and
++// Update the renderer at the playback clock, feed the audio channel, and
+ // post EC_COMPLETE once the file and its audio have run out.
+ void movie_advance(X86 *c, ComObj *g) {
+     MoviePlay *pp = movie_play_of(g);
+@@ -1971,14 +1971,18 @@
+         else
+             p.media_done = true;
+     }
+-    while (p.have_next && p.next.pts <= t) {
+-        movie_deliver_frame(c, g, p, p.next);
++    if (p.have_next && p.next.pts <= t) {
++        // This pump runs on the guest renderer's thread. Delivering several
++        // overdue samples before the game can present the first one stalls its
++        // next draw and prevents window/input messages from being serviced.
++        mf::VideoFrame due;
++        do {
++            due = std::move(p.next);
++            p.have_next = p.media.next_video(&p.next);
++        } while (p.have_next && p.next.pts <= t);
++        p.media_done = !p.have_next;
++        movie_deliver_frame(c, g, p, due);
+         ++p.video_frames;
+-        p.have_next = false;
+-        if (p.media.next_video(&p.next))
+-            p.have_next = true;
+-        else
+-            p.media_done = true;
+     }
+     if (!p.media.has_video()) {
+         p.media.fill_audio((size_t)p.media.audio_rate());

@@ -1,0 +1,61 @@
+--- a/graphics/d3d8-wgpu/src/d3d9/draw/geometry.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw/geometry.rs
+@@ -680,6 +680,11 @@
+             min = min.min(raw);
+             max = max.max(raw);
+         }
++        // An UP draw owns the only reference to its copied index stream.
++        // Validate its range normally, but do not age out reusable mesh data.
++        if Arc::strong_count(&command.index_bytes) == 1 {
++            return (min, max);
++        }
+         if !self.index_bounds.contains_key(&key) {
+             if self.index_bounds.len() >= 4096 {
+                 let mut removed = 0;
+@@ -726,6 +731,9 @@
+         if let Some(cached) = self.geometry.get(&key) {
+             return Ok(GeometryData::Buffer(cached.buffer.clone()));
+         }
++        if Arc::strong_count(bytes) == 1 {
++            return Ok(GeometryData::Stream(Arc::clone(bytes)));
++        }
+         match self.geometry_seen.get(&key) {
+             Some((seen, frame)) if seen.strong_count() != 0 => {
+                 if *frame == self.frame {
+--- a/graphics/d3d8-wgpu/src/d3d9/draw/memo.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw/memo.rs
+@@ -58,9 +58,9 @@
+         let mut examined = 0;
+         let mut texture_rejects = 0;
+         let mut found = None;
+-        if let Some(entries) = self.entries.get(&key.fingerprint) {
+-            for (index, (_, memo)) in entries.iter().enumerate().rev() {
+-                let Some(memo) = memo else { continue };
++        if let Some(entries) = self.entries.get_mut(&key.fingerprint) {
++            for (index, (_, value)) in entries.iter_mut().enumerate().rev() {
++                let Some(memo) = value.as_ref() else { continue };
+                 if COUNT {
+                     examined += 1;
+                 }
+@@ -68,7 +68,7 @@
+                     continue;
+                 }
+                 if memo.textures == *key.textures {
+-                    found = Some(index);
++                    found = value.take().map(|memo| (index, memo));
+                     break;
+                 }
+                 if COUNT {
+@@ -86,11 +86,7 @@
+                 s.memo_texture_rejects += texture_rejects;
+             });
+         }
+-        let index = found?;
+-        let memo = self.entries.get_mut(&key.fingerprint).unwrap()[index]
+-            .1
+-            .take()
+-            .unwrap();
++        let (index, memo) = found?;
+         self.len -= 1;
+         Some((
+             memo,

@@ -1,0 +1,98 @@
+--- a/graphics/d3d8-wgpu/src/d3d9/present.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/present.rs
+@@ -291,7 +291,24 @@
+ }
+
+ fn wait_slot(busy: &AtomicU32, loss: &PhysicalLoss) -> Result<(), RenderError> {
+-    let start = std::time::Instant::now();
++    wait_with_mixer(busy, loss, super::draw::PipelineWait::begin)
++}
++
++// On macOS an occluded drawable can keep the oldest lease for a second.
++// Never recycle a live Metal texture. Let the dedicated mixer refill its
++// ring while the game thread waits, as for a cold pipeline compilation.
++fn wait_with_mixer<T>(
++    busy: &AtomicU32,
++    loss: &PhysicalLoss,
++    begin: impl FnOnce() -> T,
++) -> Result<(), RenderError> {
++    use std::time::{Duration, Instant};
++    if busy.load(Ordering::Acquire) == 0 {
++        return Ok(());
++    }
++    let start = Instant::now();
++    let mut begin = Some(begin);
++    let mut _service = None;
+     while busy.load(Ordering::Acquire) != 0 {
+         if loss.is_lost() {
+             return Err(RenderError::new(
+@@ -299,15 +316,67 @@
+                 "physical device lost while waiting for a frame slot",
+             ));
+         }
+-        if start.elapsed() > std::time::Duration::from_secs(2) {
++        let elapsed = start.elapsed();
++        if elapsed > Duration::from_secs(2) {
+             return Err(RenderError::new(
+                 "D3D9::PresentHandoff",
+                 "host never released a presented frame slot",
+             ));
+         }
+-        std::thread::yield_now();
++        if elapsed < Duration::from_millis(2) {
++            std::thread::yield_now();
++        } else {
++            if let Some(enter) = begin.take() {
++                _service = Some(enter());
++            }
++            std::thread::sleep(Duration::from_micros(250));
++        }
+     }
+     Ok(())
++}
++
++#[cfg(test)]
++mod slot_tests {
++    use super::*;
++    use std::cell::Cell;
++
++    struct Service<'a>(&'a Cell<usize>);
++    impl Drop for Service<'_> {
++        fn drop(&mut self) {
++            self.0.set(self.0.get() + 1);
++        }
++    }
++
++    #[test]
++    fn idle_slot_keeps_the_game_thread() {
++        let busy = AtomicU32::new(0);
++        wait_with_mixer(&busy, &PhysicalLoss::default(), || panic!("idle slot")).unwrap();
++    }
++
++    #[test]
++    fn long_wait_hands_off_once_and_reclaims_the_game_thread() {
++        let busy = AtomicU32::new(1);
++        let returned = Cell::new(0);
++        wait_with_mixer(&busy, &PhysicalLoss::default(), || {
++            assert_eq!(busy.swap(0, Ordering::Release), 1);
++            Service(&returned)
++        }).unwrap();
++        assert_eq!(returned.get(), 1);
++    }
++
++    #[test]
++    fn device_loss_reclaims_the_game_thread_without_releasing_a_lease() {
++        let busy = AtomicU32::new(2);
++        let loss = PhysicalLoss::default();
++        let returned = Cell::new(0);
++        let result = wait_with_mixer(&busy, &loss, || {
++            loss.mark("test device removal".into());
++            Service(&returned)
++        });
++        assert!(result.unwrap_err().cause.contains("device lost"));
++        assert_eq!(busy.load(Ordering::Acquire), 2);
++        assert_eq!(returned.get(), 1);
++    }
+ }
+
+ pub(crate) fn handoff(

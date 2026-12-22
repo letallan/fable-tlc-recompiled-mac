@@ -1,0 +1,69 @@
+--- a/dx/d3d9.cpp
++++ b/dx/d3d9.cpp
+@@ -1,4 +1,5 @@
+ #include "fable_legacy_shader.h"
++#include <atomic>
+ #include "../runtime/fable_ui.h"
+ #include "fable_point_shader.h"
+ #include "adapter_profiles.h"
+@@ -295,7 +296,10 @@
+         d3d9_ref_del(current);
+     current = id;
+ }
++// Any outstanding lock forces the original, exact per-device lookup.
++static std::atomic<uint64_t> s_buffer_locks{0};
+ static bool d3d9_sync_locked_buffers(X86 *c, ComObj *dev) {
++    if (s_buffer_locks.load(std::memory_order_relaxed) == 0) return true;
+     auto callbacks = guest_memory_callbacks();
+     for (size_t slot = 16; slot <= 32; ++slot) {
+         const auto id = dev->d3d9_device->live_bindings[slot];
+@@ -1215,6 +1219,10 @@
+         if (status.code != recomp::d3d::StatusCode::Ok)
+             LOGW("d3d9: guest buffer release failed: %s", status.message.c_str());
+         h->guest_buffer.reset();
++        if (h->guest_locks) {
++            s_buffer_locks.fetch_sub(h->guest_locks, std::memory_order_relaxed);
++            h->guest_locks = 0;
++        }
+     }
+     if (h->guest_texture) {
+         auto callbacks = guest_memory_callbacks();
+@@ -5799,7 +5807,10 @@
+     auto status = recomp::d3d::guest_buffer_lock(
+         **resource.guest_buffer, d3d9_buffer_budget(), *resource.value,
+         reinterpret_cast<uintptr_t>(&callbacks), arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4));
+-    if (status.code == recomp::d3d::StatusCode::Ok) ++resource.guest_locks;
++    if (status.code == recomp::d3d::StatusCode::Ok) {
++        ++resource.guest_locks;
++        s_buffer_locks.fetch_add(1, std::memory_order_relaxed);
++    }
+     com_ret(c, bridge_result(c, status));
+ }
+
+@@ -5815,8 +5826,10 @@
+     auto status =
+         recomp::d3d::guest_buffer_unlock(**resource.guest_buffer, d3d9_buffer_budget(),
+                                          *resource.value, reinterpret_cast<uintptr_t>(&callbacks));
+-    if (status.code == recomp::d3d::StatusCode::Ok && resource.guest_locks)
++    if (status.code == recomp::d3d::StatusCode::Ok && resource.guest_locks) {
+         --resource.guest_locks;
++        s_buffer_locks.fetch_sub(1, std::memory_order_relaxed);
++    }
+     com_ret(c, bridge_result(c, status));
+ }
+
+@@ -7454,11 +7467,11 @@
+ static void d3d9_child_refs_changed(ComObj *o) {
+     if (!o || !o->dev_d3d)
+         return;
++    const bool external = o->refs > o->internal_refs;
++    if (external == o->d3d9_owner_retained)
++        return;
+     ComObj *dev = com_get(o->dev_d3d);
+     if (!dev || !dev->d3d9_device)
+-        return;
+-    const bool external = o->refs > o->internal_refs;
+-    if (external == o->d3d9_owner_retained)
+         return;
+     o->d3d9_owner_retained = external;
+     if (external)

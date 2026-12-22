@@ -1,0 +1,62 @@
+--- a/host/gpu/fable_spikes.h
++++ b/host/gpu/fable_spikes.h
+@@ -18,25 +18,34 @@
+ };
+ static_assert(sizeof(Record) == 64);
+ using Queue = fable_qa::TraceQueue<Record, 65536>;
+-inline Queue *trace() {
++// Sampling on a separate worker can run without enabling per-draw clocks
++// or tracing individual game functions on the thread being measured.
++template <bool Samples>
++inline Queue *timeline() {
+     static Queue *file = []() -> Queue * {
+-        const char *path = std::getenv("FABLE_SPIKE_TRACE");
++        const char *variable = Samples ? "FABLE_CPU_SAMPLES" : "FABLE_SPIKE_TRACE";
++        const char *path = std::getenv(variable);
+         if (!path || !*path) return nullptr;
+         FILE *out = std::fopen(path, "wbx");
+         if (!out) {
+-            std::perror("FABLE_SPIKE_TRACE");
++            std::perror(variable);
+             std::abort();
+         }
+         // Keep I/O out of individual frames. No strings formatted in the game loop.
+         std::setvbuf(out, nullptr, _IOFBF, 256 * 1024);
+         std::fwrite("FSPIKE01", 1, 8, out);
+-        auto *queue = new Queue(out, "spikes.bin", [](FILE *dst, const Record &r) {
++        auto *queue = new Queue(out, Samples ? "samples.bin" : "spikes.bin", [](FILE *dst, const Record &r) {
+             return std::fwrite(&r, sizeof r, 1, dst) == 1;
+         });
+-        if (std::atexit([] { trace()->finish(); }) != 0) std::abort();
++        if (std::atexit([] { timeline<Samples>()->finish(); }) != 0) std::abort();
+         return queue;
+     }();
+     return file;
++}
++inline Queue *trace() { return timeline<false>(); }
++inline Queue *samples() {
++    if (auto *all = trace()) return all;
++    return timeline<true>();
+ }
+ inline uint64_t stamp() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+ inline uint64_t cpu() { return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); }
+@@ -49,7 +58,7 @@
+ inline void write(Event kind, uint64_t id, uint64_t start, uint64_t end,
+                   uint64_t a = 0, uint64_t b = 0, uint64_t c = 0, uint64_t thread = 0) {
+     Record r{kind, thread ? thread : thread_id(), id, start, end, a, b, c};
+-    trace()->push(r);
++    (kind == Sample ? samples() : trace())->push(r);
+ }
+ inline void application_present(uint64_t begin, uint64_t cpu_begin, uint64_t handoff,
+                                  uint64_t handed, uint64_t slept, uint32_t interval, uint32_t refresh) {
+--- a/dx/d3d9.cpp
++++ b/dx/d3d9.cpp
+@@ -1089,7 +1089,7 @@
+ void Dev_Present(X86 *c) {
+     const auto previous_seal = fable_spikes::last_seal;
+     const bool tracing = fable_spikes::trace();
+-    if (tracing) { static fable_spikes::Sampler sampler; }
++    if (fable_spikes::samples()) { static fable_spikes::Sampler sampler; }
+     const auto begin = tracing ? fable_spikes::stamp() : 0;
+     const auto cpu_begin = tracing ? fable_spikes::cpu() : 0;
+     uint64_t handoff = 0, handed = 0;

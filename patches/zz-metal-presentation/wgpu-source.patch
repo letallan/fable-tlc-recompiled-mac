@@ -1,0 +1,97 @@
+--- /dev/null
++++ b/graphics/wgpu-hal-metal.patch
+@@ -0,0 +1,94 @@
++--- a/src/metal/mod.rs
+++++ b/src/metal/mod.rs
++@@ -35,6 +35,37 @@
++ };
++ use core::{fmt, iter, ops, ptr::NonNull, sync::atomic};
++ use std::sync::OnceLock;
+++
+++// Standalone users keep the ordinary Metal present path. Only an embedding host
+++// with a display-linked compositor registers a minimum duration for its submitting thread.
+++static PRESENT_MINIMUM_DURATION: OnceLock<extern "C" fn() -> f64> = OnceLock::new();
+++
+++type CommandTrace = extern "C" fn(*const core::ffi::c_void, u32);
+++static COMMAND_TRACE: OnceLock<CommandTrace> = OnceLock::new();
+++
+++#[unsafe(no_mangle)]
+++pub extern "C" fn recomp_set_metal_command_trace(trace: CommandTrace) {
+++    let _ = COMMAND_TRACE.set(trace);
+++}
+++
+++fn trace_command(raw: &Retained<ProtocolObject<dyn MTLCommandBuffer>>, kind: u32) {
+++    if let Some(trace) = COMMAND_TRACE.get() {
+++        trace(Retained::as_ptr(raw).cast::<core::ffi::c_void>(), kind);
+++    }
+++}
+++
+++type DrawableTrace = extern "C" fn(*const core::ffi::c_void);
+++static DRAWABLE_TRACE: OnceLock<DrawableTrace> = OnceLock::new();
+++
+++#[unsafe(no_mangle)]
+++pub extern "C" fn recomp_set_metal_drawable_trace(trace: DrawableTrace) {
+++    let _ = DRAWABLE_TRACE.set(trace);
+++}
+++
+++#[unsafe(no_mangle)]
+++pub extern "C" fn recomp_set_metal_present_duration(callback: extern "C" fn() -> f64) {
+++    let _ = PRESENT_MINIMUM_DURATION.set(callback);
+++}
++
++ use bitflags::bitflags;
++ use hashbrown::HashMap;
++@@ -730,6 +761,7 @@
++                             .fetch_add(1, atomic::Ordering::AcqRel);
++                         wait_cb.encodeSignalEvent_value(relay.event.as_ref(), release);
++                     }
+++                    trace_command(&wait_cb, 3);
++                     wait_cb.commit();
++                 }
++             }
++@@ -782,6 +814,7 @@
++             };
++
++             for cmd_buffer in command_buffers {
+++                trace_command(&cmd_buffer.raw, 0);
++                 cmd_buffer.raw.commit();
++                 // One command buffer per `end_encoding` call moves from the
++                 // "created but not yet submitted" bucket into the submitted
++@@ -794,6 +827,7 @@
++             }
++
++             if let Some(raw) = extra_command_buffer {
+++                trace_command(&raw, 2);
++                 raw.commit();
++             }
++             Ok(())
++@@ -812,9 +846,15 @@
++
++             // https://developer.apple.com/documentation/quartzcore/cametallayer/1478157-presentswithtransaction?language=objc
++             if !texture.present_with_transaction {
++-                command_buffer.presentDrawable(&texture.drawable);
+++                let duration = PRESENT_MINIMUM_DURATION.get().map_or(0.0, |get| get());
+++                if duration.is_finite() && duration > 0.0 {
+++                    command_buffer.presentDrawable_afterMinimumDuration(&texture.drawable, duration);
+++                } else {
+++                    command_buffer.presentDrawable(&texture.drawable);
+++                }
++             }
++
+++            trace_command(&command_buffer, 1);
++             command_buffer.commit();
++
++             if texture.present_with_transaction {
++--- a/src/metal/surface.rs
+++++ b/src/metal/surface.rs
++@@ -379,6 +379,10 @@
++             None => return Err(crate::SurfaceError::Timeout),
++         };
++
+++        if let Some(trace) = super::DRAWABLE_TRACE.get() {
+++            trace(Retained::as_ptr(&drawable).cast::<core::ffi::c_void>());
+++        }
+++
++         let swapchain_format = self.swapchain_format.read().unwrap();
++         let extent = self.extent.read();
++         let suf_texture = super::SurfaceTexture {

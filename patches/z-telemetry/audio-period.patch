@@ -1,0 +1,173 @@
+--- /dev/null
++++ b/host/audio/period_probe.h
+@@ -0,0 +1,76 @@
++#pragma once
++// Opt-in diagnostics for the SDL playback thread. The mixer can run without
++// a device (e.g. unit tests). Only a real device pull installs a recorder.
++#include "../../platform/os.h"
++#include <cstdint>
++#include <cstdio>
++
++namespace fable_audio {
++struct Period {
++    uint64_t ns[7]{};
++    uint32_t queued{}, frames{};
++};
++inline thread_local Period *current = nullptr;
++
++inline void mark(unsigned stage) {
++    if (current) current->ns[stage] = os_monotonic_ns();
++}
++
++class Probe {
++    struct Slow {
++        double at{}, gap{}, phases[6]{};
++        uint32_t queued{}, frames{};
++    };
++    Slow slow_[128]{};
++    Period period_{};
++    uint64_t count_{}, warning_{}, last_{};
++    double max_[6]{};
++public:
++    void begin(uint32_t queued, uint32_t frames) {
++        period_ = Period{};
++        current = &period_;
++        period_.queued = queued;
++        period_.frames = frames;
++        mark(0);
++    }
++    void end(double budget) {
++        mark(6);
++        current = nullptr;
++        const auto &p = period_;
++        const double gap = last_ ? (p.ns[0] - last_) * 1e-6 : 0.;
++        last_ = p.ns[0];
++        ++count_;
++        Slow sample;
++        sample.at = p.ns[0] * 1e-9;
++        sample.queued = p.queued;
++        sample.frames = p.frames;
++        sample.gap = gap;
++        // Allow other render functions to run without the mixer markers.
++        uint64_t previous = p.ns[0];
++        for (unsigned i = 0; i != 6; ++i) {
++            uint64_t now = p.ns[i + 1] ? p.ns[i + 1] : previous;
++            const double ms = (now - previous) * 1e-6;
++            previous = now;
++            sample.phases[i] = ms;
++            if (max_[i] < ms) max_[i] = ms;
++        }
++        if (budget > 0 && (gap > 1.5 * budget || (p.ns[6] - p.ns[0]) * 1e-6 > .5 * budget)) {
++            if (warning_ < 128) slow_[warning_] = sample;
++            ++warning_;
++        }
++    }
++    // Called after SDL has joined the callback. No new I/O, allocation or
++    // synchronization in the audio callback to collect or report timings.
++    void report() const {
++        for (uint64_t i = 0; i < warning_ && i < 128; ++i) {
++            const auto &s = slow_[i];
++            fprintf(stderr, "[audio-period] t=%.9f gap=%.3f queued=%u frames=%u pre=%.3f lock=%.3f mix=%.3f clip=%.3f capture=%.3f submit=%.3f\n",
++                    s.at, s.gap, s.queued, s.frames, s.phases[0], s.phases[1],
++                    s.phases[2], s.phases[3], s.phases[4], s.phases[5]);
++        }
++        fprintf(stderr, "[audio-phases] pulls=%llu warnings=%llu pre=%.3f lock=%.3f mix=%.3f clip=%.3f capture=%.3f submit=%.3f\n",
++                (unsigned long long)count_, (unsigned long long)warning_,
++                max_[0], max_[1], max_[2], max_[3], max_[4], max_[5]);
++    }
++};
++} // namespace fable_audio
+--- a/host/audio/sdl_sink.cpp
++++ b/host/audio/sdl_sink.cpp
+@@ -1,6 +1,9 @@
+ // sdl_sink.cpp - the mixer's output on the default playback device, through
+ // an SDL3 audio stream. SDL converts the mixer's rate to the device's.
+ #include "sink.h"
++#include "period_probe.h"
++#include <cstring>
++#include <memory>
+
+ #include <SDL3/SDL.h>
+
+@@ -56,6 +59,9 @@
+                rate, device.freq, device.channels, frames);
+         fflush(stdout);
+         period_ms_ = frames > 0 && device.freq > 0 ? 1000.0 * frames / device.freq : 0;
++        const char *trace = os_getenv("FABLE_TRACE_AUDIO_TIMES");
++        if (trace && !strcmp(trace, "1"))
++            probe_ = std::make_unique<fable_audio::Probe>();
+         SDL_ResumeAudioStreamDevice(stream_);
+         return true;
+     }
+@@ -73,6 +79,8 @@
+         SDL_DestroyAudioStream(stream_);
+         stream_ = nullptr;
+         report();
++        if (probe_) probe_->report();
++        probe_.reset();
+     }
+     // Evidence for crackle reports: a pull that arrives later than 1.5 device
+     // periods after the previous one is a gap the device filled with silence
+@@ -101,6 +109,7 @@
+             frames = self->ahead_frames_ - queued;
+         if (!frames)
+             return;
++        if (self->probe_) self->probe_->begin(queued, frames);
+         const double now = double(SDL_GetTicksNS()) * 1e-6;
+         if (self->last_pull_ms_ > 0) {
+             const double gap = now - self->last_pull_ms_;
+@@ -130,6 +139,7 @@
+         } timer{self, now};
+         self->left_.assign(frames, 0.0f);
+         self->right_.assign(frames, 0.0f);
++        if (self->probe_) fable_audio::mark(1);
+         self->render_(self->left_.data(), self->right_.data(), frames);
+         self->interleaved_.resize(size_t(frames) * 2);
+         for (uint32_t i = 0; i < frames; ++i) {
+@@ -137,7 +147,9 @@
+             self->interleaved_[i * 2 + 1] = self->right_[i];
+         }
+         SDL_PutAudioStreamData(stream, self->interleaved_.data(), int(frames * 2 * sizeof(float)));
++        if (self->probe_) self->probe_->end(self->period_ms_);
+     }
++    std::unique_ptr<fable_audio::Probe> probe_;
+     SDL_AudioStream *stream_ = nullptr;
+     double period_ms_ = 0, last_pull_ms_ = 0, max_gap_ms_ = 0, max_render_ms_ = 0;
+     uint64_t pulls_ = 0, late_ = 0, starved_ = 0;
+--- a/host/audio/mixer.cpp
++++ b/host/audio/mixer.cpp
+@@ -38,6 +38,7 @@
+ #include "../audio.h"
+ #include "../audio_capture.h"
+ #include "sink.h"
++#include "period_probe.h"
+ #include "../../dx/host_api.h"
+ // The arithmetic lives in audio_math.cpp; this file is the engine.
+
+@@ -303,6 +304,7 @@
+     uint32_t busy = 0;
+     {
+         std::lock_guard<std::mutex> render(g_render_mutex);
++        fable_audio::mark(2);
+         for (auto &[id, bus] : g_reverbs) {
+             if (bus.rate != g_render_rate)
+                 bus.configure(bus.decay, bus.pre, bus.damping, g_render_rate);
+@@ -318,6 +320,7 @@
+         if (g_music)
+             g_music(g_music_context, left, right, frames);
+     }
++    fable_audio::mark(3);
+     // The clipper: the identity below full scale, flat above it, which is the
+     // map the original's 16-bit sum performs. Nothing rides the gain.
+     uint64_t clipped = 0;
+@@ -347,8 +350,10 @@
+                 break;
+         }
+     }
++    fable_audio::mark(4);
+     if (host_capture_active())
+         host_capture_write(left, right, frames, int(busy));
++    fable_audio::mark(5);
+ }
+
+ struct Channel {

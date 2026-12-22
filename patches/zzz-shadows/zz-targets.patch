@@ -1,0 +1,53 @@
+--- a/dx/d3d9.cpp
++++ b/dx/d3d9.cpp
+@@ -1416,6 +1416,24 @@
+         }
+     }
+ }
++
++// Identify application call sites for square shadow targets. These are
++// possible guest return PCs, not a fully unwound stack. No native pointers.
++static void trace_target(X86 *cpu, const char *kind, uint32_t width, uint32_t height,
++                         uint32_t fmt, uint32_t usage) {
++    if (!enabled() || width != height || width < 512) return;
++    static thread_local unsigned viewports;
++    if (kind[0] == 'v' && viewports++ >= 8) return;
++    const uint32_t sp = cpu->r[R_ESP];
++    fprintf(stderr, "[fable-target] %s size=%ux%u fmt=%u usage=%u caller=%08x calls=",
++            kind, width, height, fmt, usage, rd32(sp));
++    for (uint32_t off = 4; off <= 256 && sp + off > sp && gm_valid(sp + off, 4); off += 4) {
++        const uint32_t pc = rd32(sp + off);
++        if (pc >= 0x401005 && pc < 0x1080000 && gm_valid(pc - 5, 5) && rd8(pc - 5) == 0xe8)
++            fprintf(stderr, "%u:%08x,", off, pc);
++    }
++    fprintf(stderr, "\n");
++}
+ } // namespace fable_shadow
+
+ static void create_texture_wgpu(X86 *c, recomp::d3d::D3d9TextureKind kind, bool d3dx) {
+@@ -1504,6 +1522,8 @@
+     if (fable_shadow::enabled() && (request.usage & 1u))
+         fprintf(stderr, "[fable-rt] caller=%08x tex=%u size=%ux%u fmt=%u levels=%u\n",
+                 rd32(c->r[R_ESP]), tex->id, request.width, request.height, request.format, request.levels);
++    if (request.usage & 1u)
++        fable_shadow::trace_target(c, "texture", request.width, request.height, request.format, request.usage);
+     uint32_t view = com_view(tex, iface);
+     if (!view) {
+         com_release(tex);
+@@ -1553,6 +1573,8 @@
+     com_retain_internal(dev);
+     s->d3d9_owner_retained = true;
+     d3d9_register_wgpu_resource(dev, s);
++    if (fable_shadow::enabled() && !offscreen)
++        fable_shadow::trace_target(c, "surface", arg(c, 1), arg(c, 2), arg(c, 3), usage);
+     uint32_t view = com_view(s, IF_D3DSURFACE9);
+     if (!view) {
+         com_release(s);
+@@ -6353,6 +6375,7 @@
+     viewport.y = rd32(v + 4);
+     viewport.width = rd32(v + 8);
+     viewport.height = rd32(v + 12);
++    fable_shadow::trace_target(c, "viewport", viewport.width, viewport.height, 0, 0);
+     memcpy(&viewport.min_z, gm_ptr(v + 16), 4);
+     memcpy(&viewport.max_z, gm_ptr(v + 20), 4);
+     com_ret(c, bridge_result(c, dev->d3d9_device->set_viewport(viewport)));

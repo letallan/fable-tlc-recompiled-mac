@@ -1,0 +1,103 @@
+--- a/dx/d3d9_bindings.json
++++ b/dx/d3d9_bindings.json
+@@ -55,6 +55,8 @@
+       "EvictManagedResources": "Dev_EvictManagedResources",
+       "GetDirect3D": "Dev_GetDirect3D",
+       "GetCreationParameters": "Dev_GetCreationParameters",
++      "ShowCursor": "Dev_ShowCursor",
++      "SetCursorPosition": "Dev_SetCursorPosition",
+       "GetDeviceCaps": "Dev_GetDeviceCaps",
+       "GetDisplayMode": "Dev_GetDisplayMode",
+       "SetGammaRamp": "Dev_SetGammaRamp",
+@@ -150,6 +152,8 @@
+       "GetDirect3D": "native",
+       "TestCooperativeLevel": "rust",
+       "GetCreationParameters": "rust",
++      "ShowCursor": "native",
++      "SetCursorPosition": "native",
+       "GetDeviceCaps": "rust",
+       "GetAvailableTextureMem": "rust",
+       "EvictManagedResources": "native",
+--- a/dx/d3d9.cpp
++++ b/dx/d3d9.cpp
+@@ -961,6 +961,14 @@
+     com_addref(d3d);
+     com_out_ptr(out, view);
+     com_ret(c, D3D_OK9);
++}
++void Dev_ShowCursor(X86 *c) {
++    ComObj *dev = this_device9(c);
++    com_ret(c, dev && win32_d3d_cursor_visible(dev->id, arg(c, 1) != 0));
++}
++void Dev_SetCursorPosition(X86 *c) {
++    if (this_device9(c))
++        host_set_cursor_pos(static_cast<int32_t>(arg(c, 1)), static_cast<int32_t>(arg(c, 2)));
+ }
+ void Dev_GetCreationParameters(X86 *c) {
+     ComObj *dev = this_device9(c);
+@@ -6036,6 +6044,7 @@
+ };
+ 
+ void d3d9_reset() {
++    win32_d3d_cursor_visible(0, false);
+     g_scratch = 0;
+     g_scratch_size = 0;
+ }
+@@ -6790,6 +6799,7 @@
+ }
+ 
+ static void d3d9_device_destroy(ComObj *o) {
++    win32_d3d_cursor_visible(o->id, false);
+     gdi_forget_surface(o->id);
+     device_discard_implicit_surfaces(o);
+     d3d9_clear_virtual_display(o);
+--- a/runtime/win32.h
++++ b/runtime/win32.h
+@@ -534,6 +534,7 @@
+ };
+ bool host_cursor_snapshot(uint64_t *revision, HostCursor *cursor);
+ void win32_cursor_changed();
++bool win32_d3d_cursor_visible(uint32_t device, bool visible);
+ uint32_t win32_load_cursor_file(X86 *c, const std::string &name);
+ uint32_t win32_load_cursor_resource(uint32_t module, uint32_t id);
+ void win32_cursor_from_icon(uint32_t handle, uint32_t hot_x, uint32_t hot_y);
+--- a/runtime/user32_cursor.cpp
++++ b/runtime/user32_cursor.cpp
+@@ -12,6 +12,7 @@
+ namespace {
+ std::map<uint32_t, HostCursor> cursors;
+ uint64_t cursor_revision = 1;
++uint32_t d3d_cursor_owner = 0;
+ uint32_t next_cursor = 0x000a0000;
+ 
+ bool decode_cursor(uint32_t p, uint32_t bytes, HostCursorFrame *frame) {
+@@ -120,6 +121,17 @@
+     ++cursor_revision;
+ }
+ 
++bool win32_d3d_cursor_visible(uint32_t device, bool visible) {
++    const bool previous = d3d_cursor_owner == device;
++    if (visible && !previous) {
++        d3d_cursor_owner = device;
++        win32_cursor_changed();
++    } else if (!visible && (previous || !device)) {
++        d3d_cursor_owner = 0;
++        win32_cursor_changed();
++    }
++    return previous;
++}
+ bool host_cursor_snapshot(uint64_t *revision, HostCursor *cursor) {
+     if (*revision == cursor_revision)
+         return false;
+@@ -128,6 +140,11 @@
+     *cursor = it == cursors.end() ? HostCursor{} : it->second;
+     cursor->handle = user32::g_cursor;
+     cursor->visible = user32::g_cursor != 0 && host_cursor_visible();
++    if (d3d_cursor_owner) {
++        cursor->visible = true;
++        if (!cursor->handle)
++            cursor->handle = 0x2af00; // system arrow
++    }
+     return true;
+ }
+ 

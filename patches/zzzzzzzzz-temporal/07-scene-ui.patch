@@ -1,0 +1,139 @@
+--- a/graphics/d3d8-wgpu/src/d3d9/draw.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw.rs
+@@ -2121,6 +2121,7 @@
+     pub(crate) struct Capture {
+         pub temporal: Option<TemporalView>,
+         pub depth: Option<wgpu::Texture>,
++        pub scene: Option<wgpu::Texture>,
+         pub camera: [f32; 20],
+         pub family: usize,
+         sampled: u32,
+@@ -2174,6 +2175,34 @@
+             }
+         }
+
++        // The Fable back buffer contains the world and UI together. The
++        // first HUD sprite uses a distinctive shader pair after the bloom
++        // composite. Stop at this boundary, on the full-size target only.
++        pub(super) fn starts_hud(
++            &self, state: &D3d9State, snapshot: &DrawSnapshot,
++            vs: Option<&super::super::shader::ShaderRecord>,
++            ps: Option<&super::super::shader::ShaderRecord>,
++        ) -> bool {
++            if self.family == 0 || self.scene.is_some() || self.sampled >> 16 != 0 ||
++               vs.is_none_or(|v| v.key.bank_id() != 0x4266bd69ca025714) ||
++               ps.is_none_or(|p| p.key.bank_id() != 0xd091eda577f34db9) ||
++               rs(state, 7) != 0 || rs(state, 14) != 0 || rs(state, 27) == 0 ||
++               rs(state, 19) != 5 || rs(state, 20) != 6 {
++                return false;
++            }
++            static ENABLE: OnceLock<bool> = OnceLock::new();
++            if !*ENABLE.get_or_init(|| std::env::var("FABLE_FX_INTERPOLATE").as_deref() == Ok("1")
++                && std::env::var("FABLE_FX_SCALER").as_deref() != Ok("temporal")
++                && std::env::var("FABLE_FX_SPLIT").as_deref() != Ok("0")) { return false; }
++            let target = snapshot.target;
++            let surface = &target.texture;
++            self.depth.as_ref().is_some_and(|depth| depth.size() == surface.size())
++                && target.width == surface.width() && target.height == surface.height()
++                && target.subresource == (0,0,0) && surface.sample_count() == 1
++                && surface.format() == wgpu::TextureFormat::Rgba8Unorm
++                && surface.usage().contains(wgpu::TextureUsages::COPY_SRC)
++        }
++
+         pub(crate) fn before_clear(&mut self, depth: Option<&SurfaceView>, flags: u32) {
+             if flags & 2 != 0 && self.depth.is_some() && depth.is_some_and(|d| Some(&d.texture) == self.depth.as_ref()) {
+                 self.sampled |= 1 << 16;
+@@ -2194,6 +2223,7 @@
+ pub(crate) struct D3d9DrawState {
+     pub(crate) camera: fable_camera::Capture,
+     pub(crate) last_camera: Option<fable_camera::Capture>,
++    hud_scenes: [Option<wgpu::Texture>; 2],
+     shaders: LruCache<String, wgpu::ShaderModule, 512, { 32 << 20 }>,
+     shader_variants: LruCache<ShaderVariantKey, Arc<CachedShaderSource>, 512, { 32 << 20 }>,
+     samplers: LruCache<SamplerKey, wgpu::Sampler, 128>,
+@@ -3334,7 +3364,28 @@
+             ps.map(|s| fingerprint(&s.code))
+         );
+     }
+-    if fable_camera::enabled() { draw.camera.observe(draw.frame, vs, state, snapshot); }
++    if fable_camera::enabled() {
++        draw.camera.observe(draw.frame, vs, state, snapshot);
++        if draw.camera.starts_hud(state, snapshot, vs, ps) {
++            flush(gpu, draw, queries)?;
++            // Read only from the same ordered queue as the next two
++            // present copies. No CPU readback or per-frame allocation.
++            let surface = snapshot.target.texture.clone();
++            let slot = &mut draw.hud_scenes[(draw.frame & 1) as usize];
++            if slot.as_ref().is_some_and(|v| v.size() != surface.size()) { *slot = None; }
++            let scene = slot.get_or_insert_with(|| gpu.device.create_texture(&wgpu::TextureDescriptor {
++                label: Some("Fable scene before HUD"),
++                size: surface.size(), mip_level_count: 1, sample_count: 1,
++                dimension: wgpu::TextureDimension::D2, format: surface.format(),
++                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC |
++                    wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
++            })).clone();
++            draw.camera.scene = Some(scene.clone());
++            gpu.record_async(move |encoder, _| {
++                encoder.copy_texture_to_texture(surface.as_image_copy(), scene.as_image_copy(), surface.size());
++            });
++        }
++    }
+     let selection = uber::select(gpu, draw, state, snapshot, vs, ps)?;
+     let covered = selection.family.is_some();
+     let geometry_started = (trace_compilation() || FRAME_TRACE.get().is_some()).then(Instant::now);
+--- a/graphics/d3d8-wgpu/src/d3d9/present.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/present.rs
+@@ -15,7 +15,7 @@
+     use std::{ffi::c_void, sync::OnceLock, time::Instant};
+     type Encode = extern "C" fn(
+         *const c_void, *const c_void, *const c_void, *const c_void, *const c_void,
+-        *const f32, *const f32, f32, u32,
++        *const f32, *const f32, f32, u32, *const c_void, *const c_void,
+     ) -> u32;
+     static ENCODE: OnceLock<Encode> = OnceLock::new();
+     #[unsafe(no_mangle)]
+@@ -96,6 +96,7 @@
+         scaled: Option<wgpu::Texture>,
+         view: Option<TemporalView>,
+         color: wgpu::Texture,
++        scene: Option<wgpu::Texture>,
+         camera: [f32; 20],
+         frame: u64,
+         time: Instant,
+@@ -199,8 +200,9 @@
+                 return;
+             };
+             let now = Instant::now();
++            let scene = pose.scene.as_ref().filter(|s| s.size() == current.size() && s.format() == current.format());
+             let previous = self.previous.replace(Previous {
+-                scaled: None, view: pose.temporal,
++                scaled: None, view: pose.temporal, scene: scene.cloned(),
+                 color: current.clone(), camera: pose.camera, frame: pose.frame, time: now,
+             });
+             let prime = !self.primed;
+@@ -245,8 +247,14 @@
+                 // SAFETY: handles are borrowed only during raw command recording.
+                 // All resources use this device. wgpu closes and submits the encoder.
+                 unsafe {
+-                    let source = crate::backend::native_present::retain_metal_texture(current)?;
+-                    let previous = crate::backend::native_present::retain_metal_texture(&prior.color)?;
++                    use crate::backend::native_present::retain_metal_texture as retain;
++                    let pair = scene.zip(prior.scene.as_ref()).filter(|(this, old)| this != old &&
++                        this.size() == old.size() && this.format() == old.format());
++                    let (source, previous, ui, old_ui) = if let Some((this, old)) = pair {
++                        (retain(this)?, retain(old)?, Some(retain(current)?), Some(retain(&prior.color)?))
++                    } else {
++                        (retain(current)?, retain(&prior.color)?, None, None)
++                    };
+                     let z = crate::backend::native_present::retain_metal_texture(&depth)?;
+                     let result = crate::backend::native_present::retain_metal_texture(target)?;
+                     raw.as_hal_mut::<Metal, _, _>(|hal| {
+@@ -258,6 +266,8 @@
+                             objc2::rc::Retained::as_ptr(&z).cast::<c_void>(),
+                             objc2::rc::Retained::as_ptr(&result).cast::<c_void>(),
+                             pose.camera.as_ptr(), prior.camera.as_ptr(), seconds, u32::from(prime),
++                            ui.as_ref().map_or(std::ptr::null(), |texture| objc2::rc::Retained::as_ptr(texture).cast::<c_void>()),
++                            old_ui.as_ref().map_or(std::ptr::null(), |texture| objc2::rc::Retained::as_ptr(texture).cast::<c_void>()),
+                         ))
+                     })
+                 }

@@ -1,0 +1,11 @@
+--- a/host/Info.plist.in
++++ b/host/Info.plist.in
+@@ -24,6 +24,8 @@
+     <string>public.app-category.role-playing-games</string>
+     <key>FableMetalFXVersion</key>
+     <integer>3</integer>
++    <key>FableShadowMapMax</key>
++    <integer>2048</integer>
+     <key>LSSupportsGameMode</key>
+     <true/>
+     <key>NSHighResolutionCapable</key>

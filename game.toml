@@ -1,0 +1,88 @@
+[game]
+id = "fable-tlc"
+name = "Fable: The Lost Chapters"
+app_name = "Fable TLC"
+bundle_id = "dev.fablerecomp.tlc"
+executable = "Fable.exe"
+sha256 = "41dc91090ae853715ac06d2e9fc96e5d545381d197ed55d624c642f34509ac10"
+image_base = 0x00400000
+entry_point = 0x00401067
+guest_size = 0x80000000
+heap_base = 0x10000000
+heap_end = 0x7c340000
+host_arena_base = 0
+guest_root = 'C:\Fable The Lost Chapters'
+windows_version = "5.1.2600"
+strict_imports = true
+store_hooks = false
+
+[translate]
+direct_variants = true
+analysis_facts = "native/d3d9-methods.json"
+code_map = "metadata"
+overrides = "native/microthread.h"
+# The 101,330 static entries fit this address-indexed table in 28.33 MiB.
+dispatch = { shift = 3, max_probe = 82 }
+
+[translate.native]
+header = "native/microthread.h"
+sources = ["native/microthread.cpp", "native/qa_observers.cpp"]
+
+[modules.aux.configdetect]
+name = "ConfigDetect.dll"
+sha256 = "d5714938af8f9378557648b7701f0a704e569970a7afb4c33e6313a3c269eaf1"
+base = 0x7d100000
+size = 0x00020000
+
+[modules.aux.eula]
+name = "Eula.dll"
+sha256 = "b21ab97e0dd830d240e3f5de46df25f6817c98f2479e1b713f46ec51395ac7a1"
+base = 0x7d000000
+size = 0x00013000
+
+[modules.aux.msvcr71]
+name = "msvcr71.dll"
+sha256 = "8094af5ee310714caebccaeee7769ffb08048503ba478b879edfef5f1a24fefe"
+base = 0x7c340000
+size = 0x56000
+
+[modules.aux.msvcp71]
+name = "msvcp71.dll"
+sha256 = "df96156f6a548fd6fe5672918de5ae4509d3c810a57bffd2a91de45a3ed5b23b"
+base = 0x7c3a0000
+size = 0x7b000
+
+[modules.aux.strings]
+name = "strings.dll"
+sha256 = "6591f93ea78b4d6817c688760a6860f8685727324cdaf44d06de848dae0cfb6c"
+base = 0x7d200000
+size = 0x00029000
+
+[setup]
+supported_version = "Steam English (App ID 204030)"
+required_dirs = ["data"]
+source_notes = "Select the installed game directory containing Fable.exe and data."
+
+[setup.layout]
+required_files = [
+    "data/Levels/FinalAlbion.wad",
+    "data/graphics/pc/frontend.big",
+    "data/shaders/pc/shaders.big",
+    "data/lang/English/dialogue.big",
+    "data/lang/English/text.big",
+    "data/Video/lionhead_logo.wmv",
+    "data/Video/microsoft_logo.wmv",
+    "data/Video/intro_comp.wmv",
+    "data/Sound/OAKVALE.OGG",
+]
+
+[launcher]
+steam_ids = ["204030"]
+install_names = ["Fable The Lost Chapters"]
+
+[render]
+d3d8_wgpu = true
+
+[registry.'HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Microsoft Games\Fable\1.0']
+langid = 1033
+setuppath = 'C:\Fable The Lost Chapters'

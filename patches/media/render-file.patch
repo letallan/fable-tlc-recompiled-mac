@@ -1,0 +1,306 @@
+--- a/dx/dshow.cpp
++++ b/dx/dshow.cpp
+@@ -682,7 +682,7 @@
+ struct MovieGraph {
+     std::vector<uint32_t> filters;       // our filter ids this graph owns
+     std::vector<uint32_t> guest_filters; // guest IBaseFilter pointers (the renderer)
+-    std::string path;
++    bool automatic_audio = false; // RenderFile routes the audio stream to the default device.
+     // The video connection negotiated in MG_Connect: the guest bank's
+     // IMemInputPin view, the frame size the renderer's VIDEOINFOHEADER must
+     // carry and the subtype bits chosen through QueryAccept. `renderer_imem`
+@@ -821,10 +821,10 @@
+         wr32(mt + 0x40, kVideoInfoHeaderSize);
+         wr32(mt + 0x44, mt + kAMMediaTypeSize);
+         uint32_t vi = mt + kAMMediaTypeSize;
+-        wr32(vi + 0x00, t.width);  // rcSource.right
+-        wr32(vi + 0x04, t.height); // rcSource.bottom
+-        wr32(vi + 0x10, t.width);  // rcTarget.right
+-        wr32(vi + 0x14, t.height); // rcTarget.bottom
++        wr32(vi + 0x08, t.width);  // rcSource.right
++        wr32(vi + 0x0c, t.height); // rcSource.bottom
++        wr32(vi + 0x18, t.width);  // rcTarget.right
++        wr32(vi + 0x1c, t.height); // rcTarget.bottom
+         wr32(vi + 0x28, 333333);   // AvgTimePerFrame: 30 fps at 100 ns
+         wr32(vi + 0x30, 40);       // bmiHeader.biSize
+         wr32(vi + 0x34, t.width);
+@@ -1584,13 +1584,6 @@
+              width, height);
+         return false;
+     }
+-    uint32_t args[2] = {host_view, mt};
+-    uint32_t hr = guest_com_method(c, guest_pin, 4, args, 2); // IPin::ReceiveConnection
+-    if (hr != S_OK) {
+-        heap_free(mt);
+-        LOGW("dshow: guest renderer refused ReceiveConnection: %08x", hr);
+-        return false;
+-    }
+     // Resolve the allocator question from the guest: the renderer's own
+     // IMemInputPin Receive path (FUN_00715110 -> filter+0x78) does not read
+     // m_pAllocator, so Get/NotifyAllocator are only mirroring if it refuses.
+@@ -1607,13 +1600,21 @@
+     }
+     memcpy(gm_ptr(iid), IID_IMemInputPin_, 16);
+     uint32_t qargs[2] = {iid, out};
+-    hr = guest_com_method(c, guest_pin, 0, qargs, 2); // IUnknown::QueryInterface
++    uint32_t hr = guest_com_method(c, guest_pin, 0, qargs, 2); // IUnknown::QueryInterface
+     imem = rd32(out);
+     heap_free(out);
+     heap_free(iid);
+     if (hr != S_OK || !imem) {
+         heap_free(mt);
+         LOGW("dshow: guest renderer has no IMemInputPin: %08x", hr);
++        return false;
++    }
++    uint32_t args[2] = {host_view, mt};
++    hr = guest_com_method(c, guest_pin, 4, args, 2); // IPin::ReceiveConnection
++    if (hr != S_OK) {
++        guest_com_method(c, imem, 2, nullptr, 0);
++        heap_free(mt);
++        LOGW("dshow: guest renderer refused ReceiveConnection: %08x", hr);
+         return false;
+     }
+     // The connection is what this does; frames arrive after
+@@ -1753,7 +1754,7 @@
+     MovieGraph &info = movie_graphs()[g->id];
+     for (uint32_t pf : info.guest_filters) {
+         uint32_t args[2] = {0, 0}; // REFERENCE_TIME 0; ignored by Pause/Stop
+-        uint32_t hr = guest_com_method(c, pf, slot, args, slot == 6 ? 3 : 1);
++        uint32_t hr = guest_com_method(c, pf, slot, args, slot == 6 ? 2 : 0);
+         LOGV("dshow: guest filter %08x IBaseFilter slot %d -> %08x", pf, slot, hr);
+     }
+ }
+@@ -1800,7 +1801,7 @@
+         return false;
+     }
+     p.opened = true;
+-    p.audio_connected = movie_audio_connected(g);
++    p.audio_connected = movie_graphs()[g->id].automatic_audio || movie_audio_connected(g);
+     LOGV("dshow: movie opens %s (%dx%d %u-bit, audio %s)", host.c_str(), (int)p.media.width(),
+          (int)p.media.height(), (unsigned)movie_graphs()[g->id].video_bits,
+          p.audio_connected ? "connected" : "absent");
+@@ -2896,7 +2897,68 @@
+          s.channels);
+     com_ret(c, S_OK);
+ }
+-DX_STUB(GB_RenderFile, E_NOTIMPL)
++// Fable supplies a texture renderer before asking the graph to render its file.
++// Its RGB24 input is also named "In" on the game's explicit Connect path.
++void GB_RenderFile(X86 *c) {
++    ComObj *g = movie_transport_this(c);
++    if (!g || arg(c, 2)) {
++        com_ret(c, g ? E_INVALIDARG : E_NOTIMPL);
++        return;
++    }
++    const uint32_t filename = arg(c, 1);
++    if (!filename || !gm_valid(filename, 2)) {
++        com_ret(c, E_POINTER);
++        return;
++    }
++    MovieGraph &graph = movie_graphs()[g->id];
++    if (graph.renderer_imem || !graph.filters.empty() || graph.guest_filters.empty()) {
++        com_ret(c, VFW_E_CANNOT_CONNECT);
++        return;
++    }
++    const std::string path = read_wide(filename);
++    if (path.empty() || win32_host_path(path, false).empty()) {
++        com_ret(c, HRESULT_FILE_NOT_FOUND);
++        return;
++    }
++    uint32_t scratch = heap_alloc(12, true, 4);
++    ComObj *source = movie_new_filter(MR_SOURCE);
++    uint32_t output = source ? movie_new_pin(source, 1, {}) : 0;
++    if (!scratch || !output) {
++        if (scratch)
++            heap_free(scratch);
++        if (source)
++            com_release(source);
++        com_ret(c, E_OUTOFMEMORY);
++        return;
++    }
++    movie_filters()[source->id].path = path;
++    movie_graph_attach(g, source);
++    wr16(scratch, 'I');
++    wr16(scratch + 2, 'n');
++    const uint32_t find_args[] = {scratch, scratch + 8};
++    bool connected = false;
++    for (uint32_t filter : graph.guest_filters) {
++        wr32(scratch + 8, 0);
++        if (guest_com_method(c, filter, 11, find_args, 2) != S_OK)
++            continue;
++        uint32_t pin = rd32(scratch + 8);
++        if (!pin)
++            continue;
++        connected = movie_connect_guest(c, g, com_get(output), pin);
++        guest_com_method(c, pin, 2, nullptr, 0); // FindPin gave us one reference.
++        if (connected)
++            break;
++    }
++    heap_free(scratch);
++    if (!connected) {
++        graph.filters.pop_back();
++        com_release(source);
++        com_ret(c, VFW_E_CANNOT_CONNECT);
++        return;
++    }
++    graph.automatic_audio = true;
++    com_ret(c, S_OK);
++}
+ void GB_AddSourceFilter(X86 *c) {
+     if (movie_graph_this(c)) {
+         MG_AddSourceFilter(c);
+@@ -4163,6 +4225,12 @@
+     auto it = movie_graphs().find(g->id);
+     if (it == movie_graphs().end())
+         return;
++    if (it->second.automatic_audio) {
++        if (X86 *c = guest_current_context()) {
++            guest_com_method(c, it->second.renderer_pin, 5, nullptr, 0); // IPin::Disconnect
++            guest_com_method(c, it->second.renderer_imem, 2, nullptr, 0);
++        }
++    }
+     std::vector<uint32_t> ours = it->second.filters;
+     it->second.filters.clear();
+     movie_graphs().erase(it);
+--- a/dx/tests/dx_tests.cpp
++++ b/dx/tests/dx_tests.cpp
+@@ -3990,7 +3990,18 @@
+ // three-frame raw AVI, and the graph's own IMediaControl::Run and
+ // IMediaEvent::GetEvent. The frames must arrive in order and the last event
+ // must be EC_COMPLETE.
+-static void test_dshow_movie_run() {
++static uint32_t g_fake_input_pin;
++
++static void fake_filter_find_input(X86 *c) {
++    const uint32_t name = arg(c, 1);
++    CHECK_EQ(rd16(name), 'I');
++    CHECK_EQ(rd16(name + 2), 'n');
++    CHECK_EQ(rd16(name + 4), 0);
++    wr32(arg(c, 2), g_fake_input_pin);
++    set_eax(c, 0);
++}
++
++static void test_dshow_movie_run(const char *retail_file = nullptr) {
+     static const uint8_t clsid_filtergraph[16] = {0xb3, 0xeb, 0x36, 0xe4, 0x4f, 0x52, 0xce, 0x11,
+                                                   0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70};
+     static const uint8_t iid_igraphbuilder[16] = {0xa9, 0x68, 0xa8, 0x56, 0xd4, 0x0a, 0xce, 0x11,
+@@ -4010,10 +4021,23 @@
+ 
+     char dir[512];
+     snprintf(dir, sizeof dir, "%s/recomp-dshow-mr-XXXXXX", os_temp_dir());
+-    CHECK(os_mkdtemp(dir) == 0);
+-    std::string file = std::string(dir) + "/raw.avi";
+-    CHECK(write_min_raw_avi(file, 4, 4, kFrames));
+-    win32_init(dir);
++    std::string file;
++    std::string filename;
++    if (retail_file) {
++        file = retail_file;
++        size_t slash = file.rfind('/');
++        CHECK(slash != std::string::npos);
++        if (slash == std::string::npos)
++            return;
++        win32_init(file.substr(0, slash).c_str());
++        filename = file.substr(slash + 1);
++    } else {
++        CHECK(os_mkdtemp(dir) == 0);
++        filename = "raw.avi";
++        file = std::string(dir) + "/" + filename;
++        CHECK(write_min_raw_avi(file, 4, 4, kFrames));
++        win32_init(dir);
++    }
+ 
+     g_fake_accept_calls = 0;
+     g_fake_accept_bits = 0;
+@@ -4052,7 +4076,7 @@
+     wr32(filter, filter_vt);
+ 
+     uint32_t clsid = sc(0x1e00), iid = sc(0x1e10), ppv = sc(0x1e20), wpath = sc(0x1f00);
+-    const char *name = "raw.avi";
++    const char *name = filename.c_str();
+     for (size_t i = 0; i <= strlen(name); ++i)
+         wr16(wpath + 2 * (uint32_t)i, (uint16_t)name[i]);
+     uint32_t cocreate = tramp("ole32.dll", "CoCreateInstance");
+@@ -4063,6 +4087,61 @@
+     CHECK(graph != 0);
+     if (!graph)
+         return;
++    if (retail_file) {
++        // Drive the same AddFilter, RenderFile, Run, sample callback and Stop
++        // sequence as the Fable texture renderer in the shipping executable.
++        g_fake_input_pin = ipin;
++        wr32(filter_vt + 11 * 4, imports_alloc_trampoline("TEST", "FindTextureInput",
++                                                         fake_filter_find_input, 3));
++        g_queue_enabled = true;
++        g_plays.clear();
++        mf::Media reference;
++        CHECK(reference.open(file));
++        CHECK_EQ(call_method(graph, 3, {filter, 0}), S_OK_);
++        CHECK(call_method(graph, 13, {wpath, 1}) != S_OK_); // reserved argument
++        CHECK_EQ(call_method(graph, 13, {wpath, 0}), S_OK_);
++        CHECK(g_fake_receive_connection);
++        CHECK_EQ(g_fake_accept_w, uint32_t(reference.width()));
++        CHECK_EQ(g_fake_accept_h, uint32_t(reference.height()));
++        CHECK_EQ(g_fake_accept_bits, 24u);
++        memcpy(g_mem + iid, iid_imediacon, 16);
++        CHECK_EQ(call_method(graph, 0, {iid, ppv}), S_OK_);
++        uint32_t control = rd32(ppv);
++        CHECK(control);
++        if (!control)
++            return;
++        CHECK_EQ(call_method(control, 7), S_OK_);
++        for (int i = 0; i < 1000 && g_fake_receive_calls < 5; ++i) {
++            dshow_frame_pump(&g_cpu);
++            os_sleep_us(5000);
++        }
++        CHECK(g_fake_receive_calls >= 5);
++        for (uint32_t size : g_fake_frame_sizes)
++            CHECK_EQ(size, uint32_t(reference.width() * reference.height() * 3));
++        for (uint8_t first : g_fake_frame_pixels) {
++            mf::VideoFrame expected;
++            CHECK(reference.next_video(&expected));
++            if (!expected.argb.empty()) {
++                // A positive RGB24 DIB starts with the blue component of
++                // the bottom left pixel of the decoded, top-down image.
++                CHECK_EQ(first, uint8_t(expected.argb[size_t(expected.height - 1) * expected.width]));
++            }
++        }
++        CHECK_EQ(!g_plays.empty(), reference.has_audio());
++        if (!g_plays.empty()) {
++            CHECK_EQ(g_plays[0].rate, reference.audio_rate());
++            CHECK_EQ(g_plays[0].channels, reference.audio_channels());
++            CHECK(g_plays[0].bytes > 0);
++        }
++        CHECK_EQ(call_method(control, 9), S_OK_);
++        CHECK_EQ(g_fake_stop_calls, 1u);
++        call_method(control, 2);
++        call_method(graph, 2);
++        printf("RenderFile %s: %u RGB24 samples, %ux%u, %zu audio starts\n",
++               filename.c_str(), g_fake_receive_calls, g_fake_accept_w, g_fake_accept_h,
++               g_plays.size());
++        return;
++    }
+     uint32_t psource = sc(0x1e30);
+     CHECK_EQ(call_method(graph, 14, {wpath, 0, psource}), S_OK_); // AddSourceFilter
+     uint32_t source = rd32(psource);
+@@ -14488,6 +14567,11 @@
+         test_audio_asset(path);
+         return g_failures ? 1 : 0;
+     }
++    if (const char *path = getenv("FABLE_TEST_RENDER_FILE")) {
++        cpu_reset();
++        test_dshow_movie_run(path);
++        return g_failures ? 1 : 0;
++    }
+     if (const char *path = getenv("RECOMP_TEST_MEDIA")) {
+         test_mf_media_decode(path);
+         return g_failures ? 1 : 0;
+@@ -14532,7 +14616,7 @@
+         {"DirectShow graph playback", test_dshow_graph_playback},
+         {"DirectShow movie graph", test_dshow_movie_graph},
+         {"DirectShow movie connect", test_dshow_movie_connect},
+-        {"DirectShow movie run", test_dshow_movie_run},
++        {"DirectShow movie run", [] { test_dshow_movie_run(); }},
+         {"palette versions", test_palette_versions},
+         {"storage generations", test_storage_generations},
+         {"draw snapshot is deep", test_draw_snapshot_is_deep},

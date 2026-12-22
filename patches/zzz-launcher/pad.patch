@@ -1,0 +1,32 @@
+--- a/host/launcher/launcher_sdl.cpp
++++ b/host/launcher/launcher_sdl.cpp
+@@ -14,6 +14,7 @@
+ #include <cmath>
+ #include <cstdio>
+ #include <cstring>
++#include <cstdlib>
+ #include <vector>
+ #include <sstream>
+
+@@ -263,6 +264,12 @@
+         SDL_GetWindowSize(window, &bw, &bh);
+         return controls::Screen{dw, dh, bw > 0 ? double(dw) / bw : 1.0, {0, 0, dw, dh}, {}};
+     };
++    const char *direct = std::getenv("FABLE_EDIT_GAMEPAD");
++    const bool gamepad_only = direct && std::strcmp(direct, "1") == 0;
++    if (gamepad_only) {
++        SDL_SetWindowTitle(window, "Fable TLC · Геймпад");
++        controller.open(controls::host_mapper_profile(), screen());
++    }
+     bool redraw = true;
+     auto to_canvas = [&](float x, float y, int *cx, int *cy) {
+         *cx = bw > 0 ? int(x * float(dw) / float(bw)) : int(x);
+@@ -433,6 +440,8 @@
+                 (action == controls::PadMapperEditorAction::Apply &&
+                  controls::host_mapper_apply(controller.profile(), true))) {
+                 controller.close();
++                if (gamepad_only)
++                    break;
+                 redraw = true;
+             }
+         }

@@ -1,0 +1,221 @@
+--- a/graphics/d3d8-wgpu/src/render/compile.rs
++++ b/graphics/d3d8-wgpu/src/render/compile.rs
+@@ -152,6 +152,10 @@
+             queue_full: 0,
+             memory_full: 0,
+         })
++    }
++
++    pub(crate) fn has_pending_jobs(&self) -> bool {
++        self.entries.values().any(|entry| matches!(entry.entry, Entry::Queued | Entry::Compiling))
+     }
+
+     pub(crate) fn end_frame(&mut self, frame: u64) {
+--- a/graphics/d3d8-wgpu/src/d3d9/draw.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw.rs
+@@ -2221,6 +2221,7 @@
+     compiler: Option<crate::render::compile::Compiler>,
+     fable_warm: Option<crate::render::compile::Compiler>,
+     warmed: FastMap<u64, ()>,
++    lights: fable_combat::LightQueue,
+     specialization: uber::RecipeCache,
+     residual_reasons: FastMap<String, u64>,
+     interpreter_draws: u64,
+@@ -2265,6 +2266,7 @@
+         self.last_camera = None;
+         self.fable_warm = None;
+         self.warmed.clear();
++        self.lights = Default::default();
+         self.memos.clear();
+         self.memo_capture.clear();
+         self.feedback_copies.clear();
+@@ -2295,6 +2297,7 @@
+             self.fable_flush_ns = 0;
+         }
+         self.collect_fable();
++        self.warm_lighting(gpu);
+         self.retire_geometry(8);
+         stats::end_frame();
+         self.memo_capture.end_frame(self.frame);
+--- a/graphics/d3d8-wgpu/src/d3d9/draw/fable_combat.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw/fable_combat.rs
+@@ -1,4 +1,4 @@
+-//! Predictions for the Steam shader bank, based on the Greatwood Lake route.
++//! Steam shader predictions for Greatwood Lake, Oakvale and Bowerstone.
+ //! Zero reuses the draw's stage, except for Overlay which reuses a cached
+ //! UI pixel shader. Other programs come from live game objects. A prediction
+ //! still needs the exact fingerprint and the normal full recipe lookup.
+@@ -205,6 +205,122 @@
+     Some(())
+ }
+
++// Deferred work uses the same validated recipe path as combat. Lighting
++// variations only replace the vertex program. Outlines also switch passes.
++fn deferred_variants(base: u64) -> &'static [Prediction] {
++    use Pass::*;
++    use Shape::Keep;
++    const EDGE: u64 = 0xd9b4de051bac70af;
++    const STENCIL: u64 = 0xb5ee785d265e1d83;
++    const FILL: u64 = 0x5fcdae6bce62d4c4;
++    match base {
++        // Animated meshes
++        0x40c5d7d7c5739382 => &[(0x115d775ed6300a3e, 0x0f05cc16e136a8f3, 0, Original, Keep)],
++        0xe588158f68c2a3a3 => &[(0x1198c7ba7312494c, 0x7b85688a4fe9c82c, 0, Original, Keep)],
++        0x97d64da87d8bfb09 => &[(0xc00297f1248f1e9c, 0x3ba770b094212624, 0, Original, Keep)],
++        // Other meshes
++        0x3bd81799c086e236 => &[(0x0d3c7aa1760b0fed, 0xdc001c63158ea6bb, 0, Original, Keep)],
++        // Particles
++        0x24f0424b09bbc998 => &[(0xea4a316fee90a672, 0xdb6bb19e2dd3b035, 0, Original, Keep)],
++        // The highlight can first appear after the character approaches
++        // a selectable object. Both passes use the same bump-map layout.
++        0xd223f262968b9dcb => &[
++            (0xb7e0951d4fbfe99f, EDGE, STENCIL, MarkBlend, Keep),
++            (0x674c32a6b3bf9cb6, EDGE, STENCIL, Mark, Keep),
++            (0x3553a8fb69812a1a, EDGE, FILL, TexturedFill, Keep),
++            (0xfcf96fcbd370e567, EDGE, FILL, Fill, Keep),
++        ],
++        // Static meshes
++        0x20c31c4362a2b0f5 | 0x3a228df5923bb98d => &[
++            (0x0760557d70af90ba, 0x34c243cfed94096d, 0, Original, Keep),
++            (0x22d211060087fa35, 0x96ceb9a3bbf44dcb, 0, Original, Keep),
++        ],
++        0x35d4fb17e760cf13 => &[(0x211ce034559436bc, 0x0246596994905783, 0, Original, Keep)],
++        0x2868735f45d81f2e => &[
++            (0x2ac23e6c2acef2d3, 0x3aa2a87bcdac6f00, 0, Original, Keep),
++            (0xad757b200214e61e, 0xbf5046c8aada67dc, 0, Original, Keep),
++        ],
++        0xa0a7f1c7f0172913 => &[
++            (0x49abd9bab6b823d8, 0x06a2504917ab5960, 0, Original, Keep),
++            (0xb293bb5b5f886158, 0xce7a5a526b9a2a00, 0, Original, Keep),
++        ],
++        0xb69e22651663de47 | 0xcf98eecbb5339006 => &[
++            (0x4e492cdf919ba205, 0x34c243cfed94096d, 0, Original, Keep),
++            (0x953eb8aab18eb6df, 0x96ceb9a3bbf44dcb, 0, Original, Keep),
++        ],
++        0x9ca7c21409d29035 => &[
++            (0x500ed3b353b160d9, 0x28fe75b22ac4b935, 0, Original, Keep),
++            (0xbd4e74e87f49e342, 0x699ba2915f6948dc, 0, Original, Keep),
++        ],
++        0x5dd54f043dae9b44 => &[
++            (0x793504f5e8ab77dd, 0xbf5046c8aada67dc, 0, Original, Keep),
++            (0x7e1fa7bf332b77eb, 0x3aa2a87bcdac6f00, 0, Original, Keep),
++        ],
++        0x4b58a10b5da1bf91 | 0xa431355cdeb725ad => &[(0x94cc2e936c9d0a1d, 0x7943ae06039dd087, 0, Original, Keep)],
++        0xb7507ac537ed6793 => &[(0xd80e66d9b5af49eb, 0x0246596994905783, 0, Original, Keep)],
++        0xbb221d33ca987d61 => &[(0xf87f2e11a9e87452, 0x3aa2a87bcdac6f00, 0, Original, Keep)],
++        // Terrain
++        0x5013781ea3f6b19a => &[(0x16c3105a9f6087f7, 0x8f6dce9156d63121, 0, Original, Keep)],
++        0xdcc0c9974bbca2f2 => &[(0x1ed6823293b6dd27, 0x354411796de88e42, 0, Original, Keep)],
++        0xfa50642a38f6c9a3 => &[(0xff3d3af5eb582cb8, 0xc38592cd6516dd3f, 0, Original, Keep)],
++        _ => &[],
++    }
++}
++
++// Lights appear in town as time advances, often minutes after loading.
++// Use only the original vertex layouts, programs and complete recipe keys.
++#[derive(Default)]
++pub(super) struct LightQueue {
++    pending: std::collections::VecDeque<(u64, PipelineRecipe)>,
++    earliest: u64,
++}
++
++impl LightQueue {
++    const SPACING: u64 = 8;
++    const LIMIT: usize = 28;
++    const MAX_RECIPE: usize = 64 << 10;
++
++    fn push(&mut self, frame: u64, expected: u64, next: PipelineRecipe) {
++        if self.pending.len() >= Self::LIMIT
++            || self.pending.iter().any(|(id, _)| *id == expected)
++            || next.retained_bytes() > Self::MAX_RECIPE
++            || next.key().fingerprint() != expected
++        {
++            return;
++        }
++        if self.pending.is_empty() {
++            self.earliest = frame.saturating_add(Self::SPACING);
++        }
++        self.pending.push_back((expected, next));
++    }
++
++    fn due(&self, frame: u64) -> bool {
++        !self.pending.is_empty() && frame >= self.earliest
++    }
++
++    fn take(&mut self, frame: u64) -> Option<(u64, PipelineRecipe)> {
++        if !self.due(frame) {
++            return None;
++        }
++        self.earliest = frame.saturating_add(Self::SPACING);
++        self.pending.pop_front()
++    }
++}
++
++impl D3d9DrawState {
++    pub(super) fn warm_lighting(&mut self, gpu: &D3d9Gpu) {
++        // Leave the worker free for the first visible combat effects.
++        if !self.lights.due(self.frame)
++            || self.fable_warm.as_ref().is_some_and(|worker| worker.has_pending_jobs())
++        {
++            return;
++        }
++        if let Some((expected, recipe)) = self.lights.take(self.frame) {
++            self.enqueue_fable(gpu, recipe, expected);
++        }
++    }
++}
++
+ impl D3d9DrawState {
+     fn combat_recipe(
+         &self,
+@@ -277,6 +393,11 @@
+                 self.enqueue_fable(gpu, next, prediction.0);
+             }
+         }
++        for &prediction in deferred_variants(base) {
++            if let Some(next) = self.combat_recipe(objects, recipe, prediction) {
++                self.lights.push(self.frame, prediction.0, next);
++            }
++        }
+     }
+ }
+
+@@ -329,6 +450,38 @@
+         }
+     }
+
++#[test]
++    fn exact_lighting_recipes_wait_their_turn() {
++        let mut queue = LightQueue::default();
++        let a = template(40);
++        let b = template(56);
++        let first = a.key().fingerprint();
++        let second = b.key().fingerprint();
++        assert_ne!(first, second);
++        queue.push(0, first, b.clone());
++        assert!(!queue.due(100));
++        queue.push(2, first, a.clone());
++        queue.push(3, first, a);
++        queue.push(4, second, b);
++        assert!(queue.take(9).is_none());
++        assert_eq!(queue.take(10).unwrap().0, first);
++        assert!(queue.take(17).is_none());
++        assert_eq!(queue.take(18).unwrap().0, second);
++        assert!(queue.take(100).is_none());
++    }
++
++    #[test]
++    fn lighting_backlog_is_bounded_and_drops_on_reset() {
++        let mut draw = D3d9DrawState::default();
++        for n in 0..LightQueue::LIMIT + 8 {
++            let item = template((n as u64 + 1) * 4);
++            draw.lights.push(1, item.key().fingerprint(), item);
++        }
++        assert_eq!(draw.lights.pending.len(), LightQueue::LIMIT);
++        draw.clear("test");
++        assert!(!draw.lights.due(100));
++    }
++
+     #[test]
+     fn unknown_base_and_missing_stages_are_skipped() {
+         assert!(predictions(0).is_empty());

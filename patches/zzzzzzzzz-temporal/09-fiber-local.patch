@@ -1,0 +1,26 @@
+--- a/runtime/fiber_locals.h
++++ b/runtime/fiber_locals.h
+@@ -22,7 +22,11 @@
+ inline thread_local State *selected = nullptr;
+
+ template<class T, Key key> inline T &local() {
+-    State &state = selected ? *selected : root;
++    // Keep the thread's root in the same slot as suspended contexts.
++    // On Darwin each use of the destructible TLS object otherwise calls
++    // both the initialization guard and another TLV lookup on the hot path.
++    if (!selected) selected = &root;
++    State &state = *selected;
+     auto &slot = state.slots[static_cast<size_t>(key)];
+     if (!slot.value) {
+         slot.value = new T{};
+--- a/runtime/seh.cpp
++++ b/runtime/seh.cpp
+@@ -255,7 +255,7 @@
+         (in != &recomp_fiber::root && in->owner && in->owner != cpu))
+         std::abort();
+     in->owner = cpu;
+-    recomp_fiber::selected = in == &recomp_fiber::root ? nullptr : in;
++    recomp_fiber::selected = in;
+     // The profiler publishes one slot per OS thread. Its top frame belongs to
+     // the newly selected call stack, including idle when that stack is empty.
+     if (recomp_profile_enabled) recomp_profile_truncate(recomp_profile_depth());

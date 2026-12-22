@@ -1,0 +1,336 @@
+--- a/graphics/d3d8-wgpu/src/d3d9.rs
++++ b/graphics/d3d8-wgpu/src/d3d9.rs
+@@ -2714,7 +2714,8 @@
+             .pending
+             .clone();
+         let context = device.gpu.as_ref().expect("device is initialized");
+-        present::handoff(&mut device.present_ring, &gpu, &target, context).map_err(|error| {
++        let camera = device.draw.last_camera.take();
++        present::handoff(&mut device.present_ring, &gpu, &target, context, camera).map_err(|error| {
+             if gpu.is_physical() {
+                 status(StatusCode::DeviceLost, gpu.loss().physical_message())
+             } else {
+--- a/graphics/d3d8-wgpu/src/d3d9/present.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/present.rs
+@@ -9,7 +9,114 @@
+     NativeReadiness, NativeSlot, NativeSubmission, begin_slot, retain_slot,
+ };
+
++#[cfg(target_os = "macos")]
++mod interpolation {
++    use super::*;
++    use std::{ffi::c_void, sync::OnceLock, time::Instant};
++    type Encode = extern "C" fn(
++        *const c_void, *const c_void, *const c_void, *const c_void, *const c_void,
++        *const f32, *const f32, f32, u32,
++    ) -> u32;
++    static ENCODE: OnceLock<Encode> = OnceLock::new();
++    #[unsafe(no_mangle)]
++    pub extern "C" fn recomp_fable_set_interpolation(encode: Encode) {
++        let _ = ENCODE.set(encode);
++    }
++
++    struct Previous {
++        color: wgpu::Texture,
++        camera: [f32; 20],
++        frame: u64,
++        time: Instant,
++    }
++
++    #[derive(Default)]
++    pub(super) struct History {
++        buffers: [Option<wgpu::Texture>; 3],
++        previous: Option<Previous>,
++        primed: bool,
++    }
++
++    impl History {
++        pub(super) fn schedule(
++            &mut self,
++            device: &wgpu::Device,
++            current: &wgpu::Texture,
++            slot: usize,
++            camera: Option<super::super::draw::fable_camera::Capture>,
++            submission: &mut NativeSubmission,
++        ) {
++            let Some(encode) = ENCODE.get().copied() else { return };
++            let Some(pose) = camera else {
++                self.previous = None;
++                self.primed = false;
++                return;
++            };
++            let now = Instant::now();
++            let previous = self.previous.replace(Previous {
++                color: current.clone(), camera: pose.camera, frame: pose.frame, time: now,
++            });
++            let prime = !self.primed;
++            self.primed = false;
++            let (Some(prior), Some(depth)) = (previous, pose.depth) else { return };
++            if prior.frame.wrapping_add(1) != pose.frame || current == &prior.color ||
++                depth.size() != current.size() || current.sample_count() != 1 ||
++                !matches!(current.format(), wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm) {
++                return;
++            }
++            let seconds = (now - prior.time).as_secs_f32();
++            let output = &mut self.buffers[slot];
++            let fresh = output.is_none();
++            let target = output.get_or_insert_with(|| device.create_texture(&wgpu::TextureDescriptor {
++                label: Some("Fable MetalFX midpoint"),
++                size: current.size(),
++                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
++                format: current.format(),
++                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT |
++                    wgpu::TextureUsages::COPY_SRC,
++                view_formats: &[],
++            }));
++            // The ring only reuses slots after BOTH leases have been retired.
++            // Source colour and depth are read between the present copy and the
++            // next guest frame in the same queue, without a CPU readback.
++            let mut raw = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
++                label: Some("Fable MetalFX frame interpolation"),
++            });
++            let status = (|| {
++                use wgpu::hal::api::Metal;
++                // SAFETY: handles are borrowed only during raw command recording.
++                // All resources use this device. wgpu closes and submits the encoder.
++                unsafe {
++                    let source = current.as_hal::<Metal>()?;
++                    let previous = prior.color.as_hal::<Metal>()?;
++                    let z = depth.as_hal::<Metal>()?;
++                    let result = target.as_hal::<Metal>()?;
++                    raw.as_hal_mut::<Metal, _, _>(|hal| {
++                        let cmd = hal?.raw_command_buffer()?;
++                        Some(encode(
++                            cmd as *const _ as *const c_void,
++                            source.raw_handle() as *const _ as *const c_void,
++                            previous.raw_handle() as *const _ as *const c_void,
++                            z.raw_handle() as *const _ as *const c_void,
++                            result.raw_handle() as *const _ as *const c_void,
++                            pose.camera.as_ptr(), prior.camera.as_ptr(), seconds, u32::from(prime),
++                        ))
++                    })
++                }
++            })().unwrap_or(0);
++            if status == 0 {
++                if fresh { *output = None; }
++                return;
++            }
++            self.primed = true;
++            submission.interpolate(raw.finish(), target, fresh, status == 2);
++        }
++    }
++}
++
+ pub(crate) struct PresentRing {
++    #[cfg(target_os = "macos")]
++    fx: interpolation::History,
+     context: PhysicalLoss,
+     slots: Vec<Arc<NativeSlot>>,
+     next: usize,
+@@ -40,9 +147,10 @@
+     gpu: &D3d9Gpu,
+     target: &OffscreenTarget,
+     context: &Arc<GpuContext>,
++    camera: Option<super::draw::fable_camera::Capture>,
+ ) -> Result<FrameHandoff, RenderError> {
+     let frame = gpu
+-        .validate("PresentHandoff", || prepare_handoff(slot, gpu, target))
++        .validate("PresentHandoff", || prepare_handoff(slot, gpu, target, camera))
+         .map_err(|error| {
+             if error.kind == crate::RenderErrorKind::Unsupported {
+                 RenderError::invalid_data("PresentHandoff", error.to_string())
+@@ -60,6 +168,7 @@
+     slot: &mut Option<PresentRing>,
+     gpu: &D3d9Gpu,
+     target: &OffscreenTarget,
++    camera: Option<super::draw::fable_camera::Capture>,
+ ) -> Result<(FrameHandoff, Arc<NativeReadiness>), RenderError> {
+     let recreate = slot.as_ref().is_none_or(|ring| {
+         !ring.context.same_context(&gpu.loss().physical_loss())
+@@ -69,6 +178,8 @@
+     });
+     if recreate {
+         *slot = Some(PresentRing {
++            #[cfg(target_os = "macos")]
++            fx: Default::default(),
+             context: gpu.loss().physical_loss(),
+             slots: (0..3)
+                 .map(|_| {
+@@ -107,12 +218,14 @@
+             gpu.loss().physical_message(),
+         ));
+     }
+-    let submission = NativeSubmission::new(
++    let mut submission = NativeSubmission::new(
+         Arc::clone(&readiness),
+         target.texture.clone(),
+         slot.texture.clone(),
+         gpu.device.clone(),
+     );
++    #[cfg(target_os = "macos")]
++    ring.fx.schedule(&gpu.device, &slot.texture, index, camera, &mut submission);
+     gpu.submit_then(move |queue| submission.submit(queue));
+     ring.next = (index + 1) % ring.slots.len();
+     Ok((
+--- a/graphics/d3d8-wgpu/src/backend/native_present.rs
++++ b/graphics/d3d8-wgpu/src/backend/native_present.rs
+@@ -8,6 +8,7 @@
+     pub busy: AtomicU32,
+ }
+ pub(crate) struct NativeReadiness {
++    generated: std::sync::OnceLock<wgpu::Texture>,
+     slot: Arc<NativeSlot>,
+     state: AtomicU32,
+     loss: Option<PhysicalLoss>,
+@@ -18,6 +19,7 @@
+     }
+ }
+ struct NativeLease {
++    intermediate: bool,
+     readiness: Arc<NativeReadiness>,
+     context: Arc<super::GpuContext>,
+ }
+@@ -27,12 +29,18 @@
+ ) -> Arc<NativeReadiness> {
+     slot.busy.store(1, Ordering::Release);
+     Arc::new(NativeReadiness {
++        generated: std::sync::OnceLock::new(),
+         slot,
+         state: AtomicU32::new(0),
+         loss,
+     })
+ }
++struct NativeInterpolation {
++    commands: wgpu::CommandBuffer,
++    initialize: Option<wgpu::TextureView>,
++}
+ pub(crate) struct NativeSubmission {
++    interpolation: Option<NativeInterpolation>,
+     readiness: Arc<NativeReadiness>,
+     source: wgpu::Texture,
+     destination: wgpu::Texture,
+@@ -51,8 +59,19 @@
+             source,
+             destination,
+             device,
++            interpolation: None,
+             submitted: false,
+         }
++    }
++    pub(crate) fn interpolate(&mut self, commands: wgpu::CommandBuffer,
++        texture: &wgpu::Texture, fresh: bool, visible: bool) {
++        if visible {
++            let _ = self.readiness.generated.set(texture.clone());
++        }
++        self.interpolation = Some(NativeInterpolation {
++            commands,
++            initialize: fresh.then(|| texture.create_view(&Default::default())),
++        });
+     }
+     pub(crate) fn submit(mut self, queue: &wgpu::Queue) {
+         if self
+@@ -63,13 +82,14 @@
+         {
+             return;
+         }
+-        match submit_copy(
++        match submit_with_interpolation(
+             &self.device,
+             queue,
+             &self.source,
+             &self.destination,
+             Arc::clone(&self.readiness),
+             None,
++            self.interpolation.take(),
+         ) {
+             Ok(()) => self.submitted = true,
+             Err(error) => log::error!("present submission failed: {error}"),
+@@ -87,7 +107,21 @@
+     readiness: Arc<NativeReadiness>,
+     context: Arc<super::GpuContext>,
+ ) -> usize {
+-    Box::into_raw(Box::new(NativeLease { readiness, context })) as usize
++    Box::into_raw(Box::new(NativeLease { readiness, context, intermediate: false })) as usize
++}
++
++// SAFETY: only called from the native D3D handoff with the original, live lease.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn recomp_fable_intermediate(lease: usize) -> usize {
++    let Some(real) = (unsafe { (lease as *const NativeLease).as_ref() }) else { return 0 };
++    if real.intermediate || real.readiness.generated.get().is_none() {
++        return 0;
++    }
++    Box::into_raw(Box::new(NativeLease {
++        readiness: Arc::clone(&real.readiness),
++        context: Arc::clone(&real.context),
++        intermediate: true,
++    })) as usize
+ }
+ pub(crate) unsafe fn lease_texture(
+     lease: usize,
+@@ -95,7 +129,11 @@
+     let lease = unsafe { (lease as *const NativeLease).as_ref() }?;
+     Some((
+         Arc::clone(&lease.context),
+-        lease.readiness.slot.texture.clone(),
++        if lease.intermediate {
++            lease.readiness.generated.get()?.clone()
++        } else {
++            lease.readiness.slot.texture.clone()
++        },
+     ))
+ }
+ pub unsafe fn present_lease_ready(lease: usize) -> u32 {
+@@ -157,6 +195,18 @@
+     destination: &wgpu::Texture,
+     readiness: Arc<NativeReadiness>,
+     converter: Option<&NativeConverter>,
++) -> Result<(), RenderError> {
++    submit_with_interpolation(device, queue, source, destination, readiness, converter, None)
++}
++
++fn submit_with_interpolation(
++    device: &wgpu::Device,
++    queue: &wgpu::Queue,
++    source: &wgpu::Texture,
++    destination: &wgpu::Texture,
++    readiness: Arc<NativeReadiness>,
++    converter: Option<&NativeConverter>,
++    post: Option<NativeInterpolation>,
+ ) -> Result<(), RenderError> {
+     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+         label: Some("present-copy"),
+@@ -197,7 +247,21 @@
+             },
+         );
+     }
+-    recomp_gpu::surface_sync::submit(queue, [encoder.finish()]);
++    if let Some(view) = post.as_ref().and_then(|job| job.initialize.as_ref()) {
++        // Establish initialized contents in wgpu's tracker before foreign writes.
++        drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
++            label: Some("initialize frame interpolation"),
++            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
++                view, resolve_target: None, depth_slice: None,
++                ops: wgpu::Operations {
++                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store,
++                },
++            })],
++            ..Default::default()
++        }));
++    }
++    let batch = std::iter::once(encoder.finish()).chain(post.map(|job| job.commands));
++    recomp_gpu::surface_sync::submit(queue, batch);
+     queue.on_submitted_work_done(move || {
+         readiness.state.store(1, Ordering::Release);
+     });
+--- a/host/Info.plist.in
++++ b/host/Info.plist.in
+@@ -23,7 +23,7 @@
+     <key>LSApplicationCategoryType</key>
+     <string>public.app-category.role-playing-games</string>
+     <key>FableMetalFXVersion</key>
+-    <integer>1</integer>
++    <integer>2</integer>
+     <key>LSSupportsGameMode</key>
+     <true/>
+     <key>NSHighResolutionCapable</key>

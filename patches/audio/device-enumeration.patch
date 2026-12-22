@@ -1,0 +1,167 @@
+--- a/dx/com.h
++++ b/dx/com.h
+@@ -75,6 +75,8 @@
+     IF_D3DMATERIAL2,
+     IF_D3DLIGHT,
+     IF_D3DTEXTURE2,
++    IF_DSCLASSFACTORY,
++    IF_DSPROPERTY,
+     IF_DSOUND,
+     IF_DSOUND8,
+     IF_DSBUFFER,
+@@ -198,6 +200,8 @@
+     K_VIEWPORT,
+     K_MATERIAL,
+     K_LIGHT,
++    K_DSCLASSFACTORY,
++    K_DSPROPERTY,
+     K_DSOUND,
+     K_DSBUFFER,
+     K_DINPUT,
+--- a/dx/dsound.cpp
++++ b/dx/dsound.cpp
+@@ -2344,7 +2344,136 @@
+     return com_new(K_DSOUND);
+ }
+ 
++const uint8_t private_class[16] =
++    IID_BYTES(0x11ab3ec0, 0x25ec, 0x11d1, 0xa4, 0xd8, 0x00, 0xc0, 0x4f, 0xc2, 0x8a, 0xca);
++const uint8_t device_props[16] =
++    IID_BYTES(0x84624f82, 0x25ec, 0x11d1, 0xa4, 0xd8, 0x00, 0xc0, 0x4f, 0xc2, 0x8a, 0xca);
++const uint8_t property_iid[16] =
++    IID_BYTES(0x31efac30, 0x515c, 0x11d0, 0xa9, 0xaa, 0x00, 0xaa, 0x00, 0x61, 0xbe, 0x93);
++const uint8_t factory_iid[16] = {1, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46};
++const uint8_t unknown_iid[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46};
++
++bool ds_guid(uint32_t address, const uint8_t (&guid)[16]) {
++    return address && gm_valid(address, 16) && memcmp(gm_ptr(address), guid, 16) == 0;
++}
++
++void return_private_interface(X86 *cpu, uint32_t iid, uint32_t out, bool factory) {
++    if (!out || !gm_valid(out, 4)) {
++        com_ret(cpu, E_POINTER);
++        return;
++    }
++    wr32(out, 0);
++    if (!ds_guid(iid, factory ? factory_iid : property_iid) && !ds_guid(iid, unknown_iid)) {
++        com_ret(cpu, E_NOINTERFACE);
++        return;
++    }
++    auto *object = com_new(factory ? K_DSCLASSFACTORY : K_DSPROPERTY);
++    uint32_t view = com_view(object, factory ? IF_DSCLASSFACTORY : IF_DSPROPERTY);
++    if (!view)
++        com_release(object);
++    wr32(out, view);
++    com_ret(cpu, view ? S_OK : E_OUTOFMEMORY);
++}
++void ds_get_class(X86 *cpu) {
++    if (!ds_guid(arg(cpu, 0), private_class)) {
++        if (arg(cpu, 2) && gm_valid(arg(cpu, 2), 4))
++            wr32(arg(cpu, 2), 0);
++        com_ret(cpu, 0x80040111u);
++        return;
++    }
++    return_private_interface(cpu, arg(cpu, 1), arg(cpu, 2), true);
++}
++void ds_private_create(X86 *cpu) {
++    if (arg(cpu, 1)) {
++        com_ret(cpu, 0x80040110u);
++        return;
++    }
++    return_private_interface(cpu, arg(cpu, 2), arg(cpu, 3), false);
++}
++void ds_private_lock(X86 *cpu) {
++    com_ret(cpu, S_OK);
++}
++void ds_private_set(X86 *cpu) {
++    com_ret(cpu, 0x80070492u);
++}
++bool is_enum_property(X86 *cpu) {
++    return ds_guid(arg(cpu, 1), device_props) && (arg(cpu, 2) == 7 || arg(cpu, 2) == 8);
++}
++void ds_private_query(X86 *cpu) {
++    uint32_t out = arg(cpu, 3);
++    if (!out || !gm_valid(out, 4)) {
++        com_ret(cpu, E_POINTER);
++        return;
++    }
++    bool supported = is_enum_property(cpu);
++    wr32(out, supported ? 1 : 0); // KSPROPERTY_SUPPORT_GET
++    com_ret(cpu, supported ? S_OK : 0x80070492u);
++}
++void ds_private_get(X86 *cpu) {
++    uint32_t data = arg(cpu, 5), count = arg(cpu, 6), size_out = arg(cpu, 7);
++    if (!is_enum_property(cpu)) {
++        com_ret(cpu, 0x80070492u);
++        return;
++    }
++    if (size_out && !gm_valid(size_out, 4)) {
++        com_ret(cpu, E_POINTER);
++        return;
++    }
++    if (size_out)
++        wr32(size_out, 8);
++    if (!data && count == 0) {
++        com_ret(cpu, S_OK);
++        return;
++    }
++    if (!data || count < 8 || !gm_valid(data, 8) || !rd32(data)) {
++        com_ret(cpu, E_INVALIDARG);
++        return;
++    }
++    // Win32 DSPROPERTY_DIRECTSOUNDDEVICE_DESCRIPTION_{A,W}_DATA. The returned pointers
++    // and identifiers belong to the same concrete device as DirectSoundEnumerateA.
++    uint32_t desc = heap_alloc(232, true);
++    if (!desc) {
++        com_ret(cpu, E_OUTOFMEMORY);
++        return;
++    }
++    wr32(desc, 0);     // DIRECTSOUNDDEVICE_TYPE_EMULATED
++    wr32(desc + 4, 0); // DIRECTSOUNDDEVICE_DATAFLOW_RENDER
++    memcpy(gm_ptr(desc + 8), GUID_RecompPlayback_, 16);
++    const char *names[] = {"Recomp Software Playback", "dsound.dll", "Recomp"};
++    for (uint32_t i = 0; i < 3; i++) {
++        uint32_t field = desc + 40 + i * 64;
++        wr32(desc + 24 + i * 4, field);
++        if (arg(cpu, 2) == 7)
++            gm_put_str(field, names[i], 64);
++        else
++            gm_put_wstr(field, names[i], 32);
++    }
++    guest_call(cpu, rd32(data), desc, rd32(data + 4));
++    heap_free(desc);
++    com_ret(cpu, S_OK);
++}
++void define_private_sound() {
++    static const ComMethod factories[] = {{"QueryInterface", 3, com_QueryInterface},
++                                          {"AddRef", 1, com_AddRef},
++                                          {"Release", 1, com_Release},
++                                          {"CreateInstance", 4, ds_private_create},
++                                          {"LockServer", 2, ds_private_lock}};
++    static const ComMethod properties[] = {{"QueryInterface", 3, com_QueryInterface},
++                                           {"AddRef", 1, com_AddRef},
++                                           {"Release", 1, com_Release},
++                                           {"Get", 8, ds_private_get},
++                                           {"Set", 7, ds_private_set},
++                                           {"QuerySupport", 4, ds_private_query}};
++    com_define(IF_DSCLASSFACTORY, "dsound.dll", "IClassFactory", factories, std::size(factories));
++    com_define(IF_DSPROPERTY, "dsound.dll", "IKsPropertySet", properties, std::size(properties));
++    com_bind(IF_DSCLASSFACTORY, K_DSCLASSFACTORY);
++    com_bind(IF_DSPROPERTY, K_DSPROPERTY);
++    com_register_iid(IF_DSCLASSFACTORY, factory_iid);
++    com_register_iid(IF_DSPROPERTY, property_iid);
++}
++
+ const ImportShim g_dsound_exports[] = {
++    {"DSOUND.dll", "DllGetClassObject", 3, ds_get_class},
+     {"DSOUND.dll", "ord1", 3, DirectSoundCreate},
+     {"DSOUND.dll", "DirectSoundCreate", 3, DirectSoundCreate},
+     {"DSOUND.dll", "ord2", 2, DirectSoundEnumerateA},
+@@ -2464,6 +2593,7 @@
+     dsound_IDirectSound3DListener_host::define("DSOUND.dll", "IDirectSound3DListener");
+     dsound_IDirectSoundNotify_host::define("DSOUND.dll", "IDirectSoundNotify");
+ 
++    define_private_sound();
+     com_bind(IF_DSOUND, K_DSOUND);
+     com_bind(IF_DSOUND8, K_DSOUND);
+     com_bind(IF_DS3DLISTENER, K_DSOUND);

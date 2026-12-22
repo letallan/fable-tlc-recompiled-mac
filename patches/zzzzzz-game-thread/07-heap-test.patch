@@ -1,0 +1,126 @@
+--- a/runtime/tests/runtime_tests.cpp
++++ b/runtime/tests/runtime_tests.cpp
+@@ -931,6 +931,107 @@
+     }
+     os_unsetenv("RECOMP_DISCOVERY");
+     remove_tree(dir);
++}
++
++static bool test_heap_reallocations() {
++    // Split a multi-page range, grow in place, then force a moving realloc.
++    const uint32_t a = heap_alloc(48);
++    const uint32_t b = heap_alloc(0x14000);
++    const uint32_t stop = heap_alloc(32);
++    if (a != HEAP_BASE || b != a + 48 || stop != b + 0x14000 || !heap_free(b))
++        return false;
++    memset(g_mem + a, 0x67, 48);
++    if (heap_realloc(a, 0x10000, true) != a || !heap_check().empty())
++        return false;
++    for (unsigned j = 0; j < 0x10000; ++j)
++        if (g_mem[a + j] != (j < 48 ? 0x67 : 0))
++            return false;
++    if (heap_realloc(a, 64) != a || !heap_check().empty())
++        return false;
++    const auto aligned = heap_alloc(128, true, 0x10000);
++    if (aligned != ((a + 64 + 0xffffu) & ~0xffffu))
++        return false;
++    const auto gap = heap_alloc(16);
++    if (gap != a + 64 || !heap_check().empty())
++        return false;
++    const auto moved = heap_realloc(a, 0x20000, true);
++    if (moved != stop + 32 || heap_owns(a) || heap_size(moved) != 0x20000)
++        return false;
++    for (unsigned j = 0; j < 0x20000; ++j)
++        if (g_mem[moved + j] != (j < 48 ? 0x67 : 0))
++            return false;
++    if (!heap_free(stop) || !heap_free(gap) || !heap_free(aligned) ||
++        !heap_free(moved) || !heap_check().empty())
++        return false;
++    // The recent free range must not win when an earlier page fits.
++    const uint32_t first = heap_alloc(64);
++    const uint32_t barrier = heap_alloc(0x8000);
++    const uint32_t later = heap_alloc(64);
++    if (!heap_free(first) || !heap_free(later) || heap_alloc(64) != first ||
++        !heap_free(first) || !heap_free(barrier))
++        return false;
++    return heap_check().empty() && heap_stats().free_bytes == HEAP_LIMIT - HEAP_BASE;
++}
++
++// Compare the allocation order with an independent, sorted vector of live blocks.
++static bool test_heap_first_fit() {
++    struct Used { uint32_t addr, bytes, size; uint8_t tag; };
++    std::vector<Used> live;
++    uint32_t seed = 0x452ccc86;
++    auto random = [&]() {
++        seed ^= seed << 13;
++        seed ^= seed >> 17;
++        seed ^= seed << 5;
++        return seed;
++    };
++    auto release = [&](size_t i) {
++        const Used used = live[i];
++        if (!heap_owns(used.addr) || heap_size(used.addr) != used.size)
++            return false;
++        for (uint32_t j = 0; j < used.size; ++j)
++            if (g_mem[used.addr + j] != used.tag)
++                return false;
++        live.erase(live.begin() + i);
++        return heap_free(used.addr) && !heap_owns(used.addr);
++    };
++    constexpr uint32_t alignments[] = {16, 16, 16, 16, 32, 64, 256, 4096};
++    for (unsigned step = 0; step < 50000; ++step) {
++        if (!live.empty() && (live.size() >= 512 || random() % 100 < 48)) {
++            if (!release(random() % live.size()))
++                return false;
++        } else {
++            const uint32_t size = (random() & 31) ? random() % 2048 : 0;
++            const uint32_t bytes = (std::max(size, 1u) + 15) & ~15u;
++            const uint32_t align = alignments[random() % 8];
++            auto round = [&](uint32_t a) { return (a + align - 1) & ~(align - 1); };
++            auto at = live.begin();
++            uint32_t expected = round(HEAP_BASE);
++            for (; at != live.end() && expected + bytes > at->addr; ++at)
++                expected = round(at->addr + at->bytes);
++            const bool clear = random() & 1;
++            const uint32_t addr = heap_alloc(size, clear, align);
++            if (addr != expected) {
++                fprintf(stderr, "first-fit step %u: got %#x expected %#x (size=%u, align=%u)\n",
++                        step, addr, expected, size, align);
++                return false;
++            }
++            if (clear)
++                for (uint32_t j = 0; j < size; ++j)
++                    if (g_mem[addr + j])
++                        return false;
++            uint8_t tag = uint8_t(random() | 1);
++            memset(g_mem + addr, tag, size);
++            live.insert(at, Used{addr, bytes, size, tag});
++        }
++        if (!(step & 127) && (!heap_check().empty() || heap_stats().used_blocks != live.size()))
++            return false;
++    }
++    while (!live.empty())
++        if (!release(random() % live.size()))
++            return false;
++    const auto stats = heap_stats();
++    return heap_check().empty() && !stats.used_blocks &&
++           stats.free_bytes == HEAP_LIMIT - HEAP_BASE;
+ }
+
+ static void test_allocator() {
+@@ -7918,6 +8019,15 @@
+         mem_shutdown();
+         return g_failures ? 1 : 0;
+     }
++    if (argc == 2 && !strcmp(argv[1], "--heap-first-fit")) {
++        mem_init();
++        check(test_heap_reallocations(), "cross-page resizing and lowest-address reuse");
++        mem_shutdown();
++        mem_init();
++        check(test_heap_first_fit(), "50000 mixed allocations/frees match ordered first fit");
++        mem_shutdown();
++        return g_failures ? 1 : 0;
++    }
+     if (argc == 3 && strcmp(argv[1], "--child-heap-refusal") == 0) {
+         if (!freopen(argv[2], "w", stderr))
+             return 2;

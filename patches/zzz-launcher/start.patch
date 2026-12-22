@@ -1,0 +1,67 @@
+--- a/tools/library.py
++++ b/tools/library.py
+@@ -1594,15 +1594,28 @@
+                 plistlib.dump({"CFBundleExecutable": "ConfigureLauncher",
+                     "CFBundleIdentifier": cfg["game"]["bundle_id"] + ".configure",
+                     "CFBundleName": "Fable Launcher", "CFBundleDisplayName": "Fable Launcher",
++                    "FableLauncherVersion": 1, "CFBundleDevelopmentRegion": "en",
+                     "NSHighResolutionCapable": True, "NSPrincipalClass": "NSApplication",
+                     "CFBundlePackageType": "APPL", "LSMinimumSystemVersion": macos_minimum}, plist,
+                     fmt=plistlib.FMT_XML)
+             game_bundle = publish_root / f"{cfg['game']['app_name']}.app"
+             configure_bundle = publish_root / configure_name
+             from app_icons import set_bundle_icon, svg_image, write_desktop_icons
+-            configure_icons = build_root / "icons/configure"
+-            write_desktop_icons(svg_image("configure"), configure_icons)
+-            set_bundle_icon(configure_bundle, configure_icons / "icon.icns")
++            # Keep the managed sidecar path for upgrades of older installations.
++            for code in ("en", "ru"):
++                localized = configure_contents / "Resources" / (code + ".lproj")
++                localized.mkdir(parents=True, exist_ok=True)
++                (localized / "InfoPlist.strings").write_text(
++                    '"CFBundleDisplayName" = "Fable Launcher";\n', encoding="utf-8")
++            icon = KIT.parent / "launcher.icns"
++            if not icon.is_file():
++                configure_icons = build_root / "icons/configure"
++                write_desktop_icons(svg_image("configure"), configure_icons)
++                icon = configure_icons / "icon.icns"
++            set_bundle_icon(configure_bundle, icon)
++            artwork = KIT.parent / "Woodland.png"
++            if artwork.is_file():
++                shutil.copyfile(artwork, configure_contents / "Resources" / artwork.name)
+             game_executable = game_bundle / "Contents" / "MacOS" / cfg["game"]["app_name"]
+             if not os.access(game_executable, os.X_OK) or not os.access(configure_executable, os.X_OK):
+                 raise ValueError("A published app executable is missing its executable permission")
+@@ -2031,8 +2044,18 @@
+     cfg = game_config.load(game_dir, root)
+     saved = read_installation_manifest(root)
+     image = validate_installed_manifest(cfg, root, saved)
+-    expected_launch = saved["launch"]
+     binary = artifact(cfg, root)
++    if game_id == "fable-tlc" and platform.system() == "Darwin":
++        # The validated sidecar of a new install is the Swift launcher.
++        # Older installations have the same path but a settings-only tool.
++        launcher = root / saved["launchPaths"]["configure"]
++        info = launcher.parent.parent / "Info.plist"
++        if launcher.is_file() and launcher.resolve() == launcher and info.is_file():
++            with info.open("rb") as stream:
++                metadata = plistlib.load(stream)
++            if (metadata.get("CFBundleIdentifier") == cfg["game"]["bundle_id"] + ".configure"
++                    and metadata.get("FableLauncherVersion") == 1):
++                binary = launcher
+     log = root / "game.log"
+     data_root = root / saved.get("paths", {}).get("dataRoot", DATA_DIR)
+     return {"game": game_id, "log": str(log), "binary": str(binary), "cwd": str(data_root)}
+@@ -2091,9 +2114,9 @@
+             with install_jobs.DestinationLock(root):
+                 launch = play(request, storage)
+             with Path(launch["log"]).open("ab") as output:
+-                subprocess.Popen([launch["binary"]], cwd=launch["cwd"], stdout=output, stderr=output,
+-                                 start_new_session=os.name != "nt")
+-            result = {"game": launch["game"], "log": launch["log"]}
++                child = subprocess.Popen([launch["binary"]], cwd=launch["cwd"], stdout=output, stderr=output,
++                                         start_new_session=os.name != "nt")
++            result = {"game": launch["game"], "log": launch["log"], "pid": child.pid}
+         else:
+             raise ValueError("Unknown library action")
+         emit("result", result=result)

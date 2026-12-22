@@ -1,0 +1,385 @@
+--- a/graphics/d3d8-wgpu/src/d3d9/draw.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw.rs
+@@ -25,6 +25,7 @@
+ use std::sync::{Arc, Weak};
+ use std::time::Instant;
+
++mod fable_combat;
+ mod ffvs;
+ mod geometry;
+ mod lru;
+@@ -2568,6 +2569,10 @@
+         base: u64,
+     ) {
+         use wgpu::{Face, PrimitiveTopology, StencilOperation};
++        if !uber::hybrid(gpu) {
++            return;
++        }
++        self.predict_combat(gpu, objects, recipe, base);
+         let expected = match base {
+             0x1c0213d5da396db2 => 0x003fb5bc77f4c2f6, // skinned mesh
+             0x984b09345a6114f5 => 0xfef2dd5af4b3fda7, // outline list
+@@ -2579,9 +2584,6 @@
+             0xebec609b42a4f611 => 0xc6e9d5550cbabf1e, // sprite lighting
+             _ => return,
+         };
+-        if !uber::hybrid(gpu) {
+-            return;
+-        }
+         let mut next = recipe.clone();
+         let d = &mut next.descriptor;
+         match base {
+@@ -2615,6 +2617,10 @@
+                 *program = Arc::clone(&shader.program);
+             }
+         }
++        self.enqueue_fable(gpu, next, expected);
++    }
++
++    fn enqueue_fable(&mut self, gpu: &D3d9Gpu, next: PipelineRecipe, expected: u64) {
+         let key = next.key();
+         if key.fingerprint() != expected || self.pipelines.get(&key).is_some() {
+             return;
+--- /dev/null
++++ b/graphics/d3d8-wgpu/src/d3d9/draw/fable_combat.rs
+@@ -0,0 +1,340 @@
++//! Predictions for the Steam shader bank, based on the Greatwood Lake route.
++//! Zero reuses the draw's stage, except for Overlay which reuses a cached
++//! UI pixel shader. Other programs come from live game objects. A prediction
++//! still needs the exact fingerprint and the normal full recipe lookup.
++use super::*;
++use super::super::shader::D3d9Objects;
++use wgpu::{
++    BlendComponent, BlendFactor, BlendOperation, BlendState, ColorWrites, CompareFunction,
++    IndexFormat, PrimitiveTopology, StencilFaceState, StencilOperation, StencilState, TextureFormat,
++};
++
++#[derive(Clone, Copy)]
++enum Pass {
++    Original,
++    Mark,
++    MarkBlend,
++    Fill,
++    TexturedFill,
++    MaxAlpha,
++    DepthOnly,
++    Translucent,
++    Additive,
++    Fog,
++    Displace,
++    DisplaceMask,
++    DisplaceMesh,
++    Overlay,
++}
++
++#[derive(Clone, Copy)]
++enum Shape {
++    Keep,
++    List,
++    Strip,
++    WideStrip,
++    TwoSided,
++}
++
++// Expected full recipe fingerprint, vertex and pixel bank IDs, state, geometry.
++// Only use real vertex attributes observed on the triggering mesh.
++type Prediction = (u64, u64, u64, Pass, Shape);
++
++fn predictions(base: u64) -> &'static [Prediction] {
++    use Pass::*;
++    use Shape::*;
++    const STENCIL: u64 = 0xb5ee785d265e1d83;
++    const OUTLINE: u64 = 0xd29b652ed762d3cd;
++    const STATIC: u64 = 0x2e9416efbdb343b9;
++    const SKIN: u64 = 0x887d391fa9bd1fae;
++    const BUMP: u64 = 0x407f77954ce46a35;
++    const FOG_SKIN: u64 = 0x71329504e5a5dd2a;
++    match base {
++        // Scenery, characters and bump-mapped armour. Prepare both passes of
++        // the target outline before the first lock-on.
++        0xa0a7f1c7f0172913 => &[
++            (0x859a641621e59223, STATIC, STENCIL, Mark, Keep),
++            (0x25e1500f130618c1, STATIC, OUTLINE, TexturedFill, Keep),
++            (0x6e1fb95cdc8d5455, STATIC, OUTLINE, Fill, List),
++            (0xc4e509f73f0b32f2, 0xf1636f778e1c6929, 0, Original, Keep),
++            (0xce5349a0b47f2a38, 0xa5ac4a7aeedc74e0, 0x5bdd6202d6c7f21a, Translucent, List),
++        ],
++        0xe67bd4c673d0b848 => &[
++            (0xc0ea7bc4c8e85a72, SKIN, STENCIL, Mark, Keep),
++            (0x934da5c1950f9ee7, SKIN, OUTLINE, Fill, Keep),
++            (0x809b3a2b8402fe70, 0, 0x3cec84c0dfc470c2, Original, Keep),
++            (0x56ec648cf81d927e, SKIN, STENCIL, MarkBlend, Keep),
++            (0x5a5be1929538b280, SKIN, 0xad64217f5a52328f, MaxAlpha, List),
++            (0xb9e8db51db06cbad, SKIN, 0x90aae22de476b9b9, Mark, List),
++        ],
++        0x97d64da87d8bfb09 => &[
++            (0x73119620943dae0f, BUMP, STENCIL, Mark, Keep),
++            (0x7db09fd253c2d29e, BUMP, 0x5fcdae6bce62d4c4, Fill, Keep),
++            (0x36c3e6017849ab07, 0, 0x295bc3f9bb749f1a, Original, Keep),
++        ],
++        // The depth pre-pass runs during loading. The transparent skin
++        // draw can first appear after the character is already targeted.
++        0x353c67dff813f067 => &[
++            (0xdc59e02c6401d695, 0, 0, DepthOnly, List),
++            (0x782dfa9632651b2d, 0, 0, DepthOnly, Strip),
++            (0xa151f39615a6246f, 0, 0, DepthOnly, WideStrip),
++            (0xb4c9d58dc9263fb0, FOG_SKIN, 0, Translucent, Strip),
++            (0xd01eac010131331f, FOG_SKIN, 0, Translucent, WideStrip),
++            (0xc9d688fc478b3f6c, 0, 0, Translucent, WideStrip),
++            (0x59a3e5f83d88206d, SKIN, 0xad64217f5a52328f, MaxAlpha, Strip),
++            (0x801141c52b910e30, SKIN, 0x90aae22de476b9b9, Mark, Strip),
++        ],
++        // Screen effects, targeting UI, particles and trails.
++        0x8d25a04669e935b3 => &[
++            (0xa4508e37d0a9af7a, 0, 0x1b0166deaa761d70, Original, Keep),
++            (0xa467946c30326683, 0xb7d2b2f2e132bf35, 0xbb4de503c49cdad9, Fog, Keep),
++        ],
++        0x485378cac1b55681 => &[(0x45ef719f686fec44, 0, 0x90688de40cedd9bf, Original, Keep)],
++        0xe4abd33b4c7728b7 => &[(0x9f1f7996af53c63f, 0xf6acb6150c979bcb, 0, Overlay, TwoSided)],
++        0xfc4c6a4e6651e6d7 => &[(0xde8d9ef2f1a028f1, 0, 0xadafc08c6b8bd5c8, Displace, Keep)],
++        0x6722ae186f17a79d => &[
++            (0x690c3c7d6a3a11a7, 0xe61b5d19d6c356f4, 0x944bb2a028b8a931, DisplaceMesh, Keep),
++            (0xa97f57ececf32b88, 0xe61b5d19d6c356f4, 0x944bb2a028b8a931, DisplaceMask, Keep),
++            (0x6f1099c8c63fb6cc, 0x777d1c4bdaa17303, 0x9ccdb16339d92bab, Translucent, Keep),
++        ],
++        0x0573f17e8ad30095 => &[
++            (0x8b600536e2e85ec1, 0xa483c52def340711, 0, Original, Keep),
++            (0xacb42eef75994ba5, 0x4047e358e1abffad, 0, Translucent, TwoSided),
++            (0xfa8700f58f6f8301, 0x4047e358e1abffad, 0, Additive, TwoSided),
++        ],
++        // Extra point lights on terrain and meshes during combat.
++        0x9ce45b90624db407 => &[(0x4b15c1b2a4e66406, 0, 0x3cec84c0dfc470c2, Original, Keep)],
++        0xe368541647d2ff95 => &[(0x0ee69d2f630f1a95, 0, 0x3cec84c0dfc470c2, Original, Keep)],
++        0xb4f4e822c204433a => &[(0x2e6e1bb2960d8611, 0x78b3e1fe0f286b99, 0, Original, Keep)],
++        0xdcc0c9974bbca2f2 => &[(0x098b65f2eac69701, 0xa6bbef06ad37ceda, 0, Original, Keep)],
++        0x5013781ea3f6b19a => &[(0x65b2cc6585b1c7cd, 0xbcbaab5d5786b29d, 0, Original, Keep)],
++        0xcf98eecbb5339006 => &[(0xb69e22651663de47, 0xfed578c479b2e1f7, 0, Original, Keep)],
++        0x3a228df5923bb98d => &[(0x20c31c4362a2b0f5, 0xfed578c479b2e1f7, 0, Original, Keep)],
++        _ => &[],
++    }
++}
++
++fn blend(src_factor: BlendFactor, dst_factor: BlendFactor, operation: BlendOperation) -> BlendState {
++    let color = BlendComponent { src_factor, dst_factor, operation };
++    BlendState { color, alpha: color }
++}
++
++fn stencil(compare: CompareFunction, pass_op: StencilOperation, read: u32, write: u32) -> StencilState {
++    let front = StencilFaceState { compare, pass_op, ..StencilFaceState::IGNORE };
++    StencilState { front, back: front, read_mask: read, write_mask: write }
++}
++
++fn configure(d: &mut PipelineDescriptor, pass: Pass) -> Option<()> {
++    use Pass::*;
++    let target = d.target.as_mut()?;
++    let alpha = || blend(BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, BlendOperation::Add);
++    match pass {
++        Original => {}
++        Additive => {
++            target.blend = Some(blend(BlendFactor::One, BlendFactor::One, BlendOperation::Add));
++        }
++        Overlay => {
++            d.primitive.topology = PrimitiveTopology::TriangleStrip;
++            let mut mode = blend(BlendFactor::One, BlendFactor::OneMinusSrcAlpha, BlendOperation::Add);
++            mode.color.dst_factor = BlendFactor::OneMinusSrc;
++            target.blend = Some(mode);
++        }
++        Fill | TexturedFill | MaxAlpha | DisplaceMesh => {
++            d.depth = None;
++            target.format = TextureFormat::Bgra8Unorm;
++            target.blend = match pass {
++                MaxAlpha => Some(blend(BlendFactor::One, BlendFactor::One, BlendOperation::Max)),
++                DisplaceMesh => Some(alpha()),
++                _ => None,
++            };
++            target.write_mask = if matches!(pass, DisplaceMesh) {
++                ColorWrites::ALL - ColorWrites::RED
++            } else {
++                ColorWrites::ALL
++            };
++        }
++        Mark | MarkBlend | DepthOnly | Translucent | Fog | Displace | DisplaceMask => {
++            let depth = d.depth.get_or_insert_with(|| wgpu::DepthStencilState {
++                format: TextureFormat::Depth24PlusStencil8,
++                depth_write_enabled: Some(false),
++                depth_compare: Some(CompareFunction::Always),
++                stencil: StencilState::default(),
++                bias: wgpu::DepthBiasState::default(),
++            });
++            depth.depth_write_enabled = Some(matches!(pass, DepthOnly));
++            depth.stencil = match pass {
++                Mark | MarkBlend => {
++                    stencil(CompareFunction::Always, StencilOperation::Replace, u32::MAX, 4)
++                }
++                DisplaceMask => stencil(CompareFunction::Always, StencilOperation::Replace, 1, 1),
++                Fog => stencil(CompareFunction::Equal, StencilOperation::Zero, 4, u32::MAX),
++                Displace => stencil(CompareFunction::Equal, StencilOperation::Zero, 1, u32::MAX),
++                _ => stencil(CompareFunction::Always, StencilOperation::Keep, 0, 0),
++            };
++            target.format = TextureFormat::Rgba8Unorm;
++            target.blend = matches!(pass, MarkBlend | Translucent | Displace | Fog).then(alpha);
++            target.write_mask = if matches!(pass, Mark | MarkBlend | DepthOnly | DisplaceMask) {
++                ColorWrites::empty()
++            } else {
++                ColorWrites::ALL
++            };
++        }
++    }
++    Some(())
++}
++
++fn geometry(recipe: &mut PipelineRecipe, shape: Shape) -> Option<()> {
++    let p = &mut recipe.descriptor.primitive;
++    match shape {
++        Shape::Keep => {}
++        Shape::List => {
++            p.topology = PrimitiveTopology::TriangleList;
++            p.strip_index_format = None;
++        }
++        Shape::Strip | Shape::WideStrip => {
++            p.topology = PrimitiveTopology::TriangleStrip;
++            p.strip_index_format = Some(IndexFormat::Uint16);
++            if matches!(shape, Shape::WideStrip) {
++                let [(stride, _)] = recipe.interface.vertex_buffers.as_mut_slice() else { return None };
++                if *stride != 40 { return None; }
++                *stride = 56;
++            }
++        }
++        Shape::TwoSided => p.cull_mode = None,
++    }
++    Some(())
++}
++
++impl D3d9DrawState {
++    fn combat_recipe(
++        &self,
++        objects: &D3d9Objects,
++        base: &PipelineRecipe,
++        (_, vs, ps, pass, shape): Prediction,
++    ) -> Option<PipelineRecipe> {
++        let mut next = base.clone();
++        let mut counts = [0; 2];
++        let mut slots = 0;
++        for (stage, id) in [vs, ps].into_iter().enumerate() {
++            let ShaderRecipe::Program { key, program, settings } = &mut next.shaders[stage] else {
++                return None;
++            };
++            if id != 0 && key.bank_id() != id {
++                let shader = objects.shaders.values().find(|s| {
++                    s.pixel == (stage == 1) && s.key.bank_id() == id
++                })?;
++                *key = shader.key.clone();
++                *program = Arc::clone(&shader.program);
++            }
++            counts[stage] = program.const_limit();
++            if stage == 1 {
++                let mask = program.sampled_slots();
++                settings.variant.unbound = if matches!(pass, Pass::DepthOnly | Pass::Fill) {
++                    mask
++                } else {
++                    0
++                };
++                if matches!(pass, Pass::Displace) {
++                    settings.opaque_slots = 4;
++                }
++                slots = mask & !settings.variant.unbound;
++            }
++        }
++        if matches!(pass, Pass::Overlay) {
++            // Fixed-function pixel stage shared with an earlier UI draw.
++            let (_, (_, ui)) = self.pipelines.iter()
++                .find(|(k, _)| k.fingerprint() == 0x410d8726bebc3645)?;
++            next.shaders[1] = ui.shaders[1].clone();
++        } else if !matches!(pass, Pass::Original) {
++            let mut textures = [None; MAX_SAMPLERS];
++            for (i, t) in textures.iter_mut().enumerate() {
++                if slots & (1u16 << i) != 0 {
++                    *t = Some(TextureLayout {
++                        depth: false,
++                        filterable: true,
++                        dimension: wgpu::TextureViewDimension::D2,
++                    });
++                }
++            }
++            next.interface.bindings = LayoutKey::Draw {
++                vs: counts[0], ps: counts[1], textures,
++            }.entries().into();
++        }
++        geometry(&mut next, shape)?;
++        configure(&mut next.descriptor, pass)?;
++        Some(next)
++    }
++
++    pub(super) fn predict_combat(
++        &mut self,
++        gpu: &D3d9Gpu,
++        objects: &D3d9Objects,
++        recipe: &PipelineRecipe,
++        base: u64,
++    ) {
++        for &prediction in predictions(base) {
++            if let Some(next) = self.combat_recipe(objects, recipe, prediction) {
++                self.enqueue_fable(gpu, next, prediction.0);
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn template(stride: u64) -> PipelineRecipe {
++        PipelineRecipe {
++            shaders: [ShaderRecipe::Source("vs".into()), ShaderRecipe::Source("ps".into())],
++            interface: InterfaceKey {
++                material: true,
++                bindings: Arc::from([]),
++                vertex_buffers: smallvec![(stride, smallvec![])],
++            },
++            descriptor: PipelineDescriptor {
++                entry_points: ["vs_main", "ps_main"],
++                target: Some(TextureFormat::Rgba8Unorm.into()),
++                primitive: wgpu::PrimitiveState::default(),
++                depth: None,
++                multisample: wgpu::MultisampleState::default(),
++            },
++        }
++    }
++
++    #[test]
++    fn padded_strip_only_changes_the_compatible_copy() {
++        let base = template(40);
++        let mut next = base.clone();
++        geometry(&mut next, Shape::WideStrip).unwrap();
++        assert_eq!(base.interface.vertex_buffers[0].0, 40);
++        assert_eq!(next.interface.vertex_buffers[0].0, 56);
++        assert_eq!(next.descriptor.primitive.strip_index_format, Some(IndexFormat::Uint16));
++        assert_ne!(base.key(), next.key());
++        assert!(geometry(&mut template(32), Shape::WideStrip).is_none());
++    }
++
++    #[test]
++    fn stencil_mark_and_composite_use_the_same_bit() {
++        for (writer, reader, bit) in [(Pass::Mark, Pass::Fog, 4), (Pass::DisplaceMask, Pass::Displace, 1)] {
++            let mut mark = template(40).descriptor;
++            configure(&mut mark, writer).unwrap();
++            let mut composite = template(24).descriptor;
++            configure(&mut composite, reader).unwrap();
++            assert_eq!(mark.target.unwrap().write_mask, ColorWrites::empty());
++            assert_eq!(mark.depth.unwrap().stencil.write_mask, bit);
++            let stencil = composite.depth.unwrap().stencil;
++            assert_eq!(stencil.read_mask, bit);
++            assert_eq!(stencil.front.pass_op, StencilOperation::Zero);
++        }
++    }
++
++    #[test]
++    fn unknown_base_and_missing_stages_are_skipped() {
++        assert!(predictions(0).is_empty());
++        let draw = D3d9DrawState::default();
++        let objects = D3d9Objects::default();
++        let hint = predictions(0x353c67dff813f067)[0];
++        assert!(draw.combat_recipe(&objects, &template(40), hint).is_none());
++    }
++}

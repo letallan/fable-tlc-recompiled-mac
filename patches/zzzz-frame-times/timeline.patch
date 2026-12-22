@@ -1,0 +1,481 @@
+--- /dev/null
++++ b/host/gpu/fable_samples.h
+@@ -0,0 +1,74 @@
++// Optional, in-process time sampling of the thread calling D3D9 Present.
++// Only code offsets in this executable are retained. The collector does
++// not suspend threads, record stack data, or access another process.
++#pragma once
++#include "fable_spikes.h"
++#include <mach/mach.h>
++#include <mach/mach_vm.h>
++#include <mach-o/dyld.h>
++#include <mach-o/getsect.h>
++#include <ptrauth.h>
++#include <atomic>
++#include <chrono>
++#include <cstring>
++#include <thread>
++
++namespace fable_spikes {
++struct Sampler {
++    std::atomic<bool> done{false};
++    std::thread worker;
++
++    Sampler() {
++        const char *path = std::getenv("FABLE_SAMPLE_CPU");
++        if (!path || std::strcmp(path, "1") != 0) return;
++        const auto image = reinterpret_cast<const mach_header_64 *>(_dyld_get_image_header(0));
++        unsigned long bytes = 0;
++        const auto base = uintptr_t(getsegmentdata(image, "__TEXT", &bytes));
++        if (!base || !bytes || bytes >= UINT32_MAX) return;
++        const auto owner = mach_thread_self();
++        const auto id = thread_id();
++        worker = std::thread([this, base, bytes, owner, id]() {
++            pthread_setname_np("Fable CPU sampler");
++            auto offset = [base, bytes](uintptr_t address) -> uint64_t {
++                return address >= base && address - base < bytes ? address - base : 0;
++            };
++            uint32_t random = 17;
++            while (!done.load(std::memory_order_relaxed)) {
++                random = random * 1664525u + 1013904223u;
++                std::this_thread::sleep_for(std::chrono::microseconds(400 + (random >> 24)));
++                arm_thread_state64_t state{};
++                mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
++                const auto t = stamp();
++                if (thread_get_state(owner, ARM_THREAD_STATE64, reinterpret_cast<thread_state_t>(&state),
++                                     &count) != KERN_SUCCESS)
++                    break;
++                // The caller can switch stacks at any time. Validate a bounded
++                // chain of frame pointers using fallible reads in this task.
++                struct Frame { uintptr_t previous, link; };
++                uint64_t offsets[8] = {offset(arm_thread_state64_get_pc(state)),
++                                       offset(arm_thread_state64_get_lr(state) - 1)};
++                auto fp = arm_thread_state64_get_fp(state);
++                for (int i = 2; i < 8 && fp && !(fp & 15); ++i) {
++                    Frame frame{};
++                    mach_vm_size_t size = 0;
++                    if (mach_vm_read_overwrite(mach_task_self(), fp, sizeof frame, uintptr_t(&frame),
++                                               &size) != KERN_SUCCESS || size != sizeof frame)
++                        break;
++                    auto lr = ptrauth_strip(reinterpret_cast<void *>(frame.link), ptrauth_key_return_address);
++                    offsets[i] = offset(uintptr_t(lr) - 1);
++                    if (frame.previous <= fp || frame.previous - fp > (8u << 20))
++                        break;
++                    fp = frame.previous;
++                }
++                write(Sample, offsets[0] | offsets[1] << 32, t, stamp(), offsets[2] | offsets[3] << 32,
++                      offsets[4] | offsets[5] << 32, offsets[6] | offsets[7] << 32, id);
++            }
++            mach_port_deallocate(mach_task_self(), owner);
++        });
++    }
++    ~Sampler() {
++        done.store(true, std::memory_order_relaxed);
++        if (worker.joinable()) worker.join();
++    }
++};
++} // namespace fable_spikes
+--- /dev/null
++++ b/host/gpu/fable_spikes.h
+@@ -0,0 +1,72 @@
++// Optional frame timeline for the Mac port. All times use the same uptime
++// domain as CACurrentMediaTime and CAMetalDrawable.presentedTime.
++#pragma once
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <ctime>
++#include <pthread.h>
++
++namespace fable_spikes {
++enum Event : uint64_t {
++    Guest = 1, Handoff, Seal, Commit, Draw, Shader, Read, Select, Drawable,
++    Compose, GPU, Graph, Sleep, Ready, Prepare, ThreadWait, Sample
++};
++struct Record {
++    uint64_t event, thread, frame, start, end, a, b, c;
++};
++static_assert(sizeof(Record) == 64);
++inline FILE *trace() {
++    static FILE *file = []() -> FILE * {
++        const char *path = std::getenv("FABLE_SPIKE_TRACE");
++        if (!path || !*path) return nullptr;
++        FILE *out = std::fopen(path, "wbx");
++        if (!out) {
++            std::perror("FABLE_SPIKE_TRACE");
++            std::abort();
++        }
++        // Keep I/O out of individual frames. No strings formatted in the game loop.
++        std::setvbuf(out, nullptr, _IOFBF, 256 * 1024);
++        std::fwrite("FSPIKE01", 1, 8, out);
++        return out;
++    }();
++    return file;
++}
++inline uint64_t stamp() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
++inline uint64_t cpu() { return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); }
++inline uint64_t thread_id() {
++    static thread_local uint64_t tid = []() { uint64_t t = 0; pthread_threadid_np(nullptr, &t); return t; }();
++    return tid;
++}
++inline thread_local uint64_t last_seal = 0;
++inline thread_local uint64_t selected = 0;
++inline void write(Event kind, uint64_t id, uint64_t start, uint64_t end,
++                  uint64_t a = 0, uint64_t b = 0, uint64_t c = 0, uint64_t thread = 0) {
++    Record r{kind, thread ? thread : thread_id(), id, start, end, a, b, c};
++    std::fwrite(&r, sizeof r, 1, trace());
++}
++inline void application_present(uint64_t begin, uint64_t cpu_begin, uint64_t handoff,
++                                 uint64_t handed, uint64_t slept, uint32_t interval, uint32_t refresh) {
++    static thread_local uint64_t prev = 0, cpu_prev = 0;
++    const auto end = stamp(), cpu_end = cpu();
++    write(Guest, last_seal, prev, begin, cpu_begin - cpu_prev, interval, refresh);
++    write(Handoff, last_seal, begin, handed, handoff, cpu_end - cpu_begin);
++    write(Commit, last_seal, handed, end, slept);
++    prev = end;
++    cpu_prev = cpu_end;
++}
++
++// Only write the waits that consumed a meaningful fraction of a refresh.
++struct Wait {
++    Event kind;
++    uint64_t start, target;
++    Wait(Event e, uint64_t value) : kind(e), start(trace() ? stamp() : 0), target(value) {}
++    ~Wait() {
++        if (start) {
++            uint64_t end = stamp();
++            if (end - start >= 250000)
++                write(kind, last_seal, start, end, target);
++        }
++    }
++};
++} // namespace fable_spikes
+--- a/runtime/kernel32.cpp
++++ b/runtime/kernel32.cpp
+@@ -1,3 +1,4 @@
++#include "../host/gpu/fable_spikes.h"
+ #include "seh.h"
+ #include "profile.h"
+ #include "game_config.h"
+@@ -3597,6 +3598,7 @@
+ }
+
+ void sched_sleep_ms(uint32_t ms) {
++    fable_spikes::Wait delay(fable_spikes::Sleep, ms);
+     sched_run_checkpoint();
+     GuestThread *me = cur_thread();
+     if (ms == 0) {
+@@ -3649,6 +3651,7 @@
+ // deadline passes.
+ uint32_t sched_wait_objects_impl(X86 *c, const uint32_t *handles_, uint32_t count, bool wait_all,
+                                  uint32_t timeout_ms, bool alertable) {
++    fable_spikes::Wait delay(fable_spikes::ThreadWait, timeout_ms);
+     sched_run_checkpoint();
+     if (!count || count > MAXIMUM_WAIT_OBJECTS_) {
+         set_last_error(87);
+--- a/platform/os_posix.cpp
++++ b/platform/os_posix.cpp
+@@ -1,6 +1,8 @@
+ // os_posix.cpp - the platform layer on macOS and Linux. The only file above
+ // third_party/ that may include a POSIX or Mach header besides os_win32.cpp.
+ #include "os.h"
++#include "../host/gpu/fable_spikes.h"
++
+
+ #include <string>
+
+@@ -669,7 +671,15 @@
+     return open(path, native_flags(flags), 0644);
+ }
+ int64_t os_fd_read(int fd, void *buf, size_t n) {
+-    return (int64_t)read(fd, buf, n);
++    if (!fable_spikes::trace()) return (int64_t)read(fd, buf, n);
++    const auto start = fable_spikes::stamp();
++    const int64_t result = read(fd, buf, n);
++    const int error = errno;
++    const auto end = fable_spikes::stamp();
++    if (end - start >= 250000 || n >= (256u << 10))
++        fable_spikes::write(fable_spikes::Read, fable_spikes::last_seal, start, end, fd, n, result);
++    errno = error;
++    return result;
+ }
+ int64_t os_fd_write(int fd, const void *buf, size_t n) {
+     return (int64_t)write(fd, buf, n);
+--- a/dx/d3d9.cpp
++++ b/dx/d3d9.cpp
+@@ -5,6 +5,7 @@
+ #include "dx.h"
+ #include "../runtime/guest.h"
+ #include "../runtime/memory.h"
++#include "../host/gpu/fable_samples.h"
+ #include "host_api.h"
+ #include "frame_dump.h"
+ #include "d3d9_constants.inc"
+@@ -874,8 +875,9 @@
+     dev->hwnd = device_window;
+     device_discard_implicit_surfaces(dev);
+     d3d9_sync_virtual_display(c, dev, dev->hwnd);
+-    LOGW("d3d9: Reset to %ux%u windowed=%u", request.present.width, request.present.height,
+-         request.present.windowed);
++    LOGW("d3d9: Reset to %ux%u windowed=%u refresh=%u interval=0x%x", request.present.width,
++         request.present.height, request.present.windowed, request.present.fullscreen_refresh_rate,
++         request.present.presentation_interval);
+     com_ret(c, D3D_OK9);
+ }
+
+@@ -1079,6 +1081,11 @@
+ // buffer goes to the host as a 32-bit frame: the first thing this module puts
+ // on screen.
+ void Dev_Present(X86 *c) {
++    const bool tracing = fable_spikes::trace();
++    if (tracing) { static fable_spikes::Sampler sampler; }
++    const auto begin = tracing ? fable_spikes::stamp() : 0;
++    const auto cpu_begin = tracing ? fable_spikes::cpu() : 0;
++    uint64_t handoff = 0, handed = 0;
+     ComObj *dev = this_device9(c);
+     if (!dev || !dev->d3d9_device) {
+         com_ret(c, D3DERR_INVALIDCALL);
+@@ -1113,6 +1119,7 @@
+     if (!dx_dump_enabled() && direct && dev->d3d9_device->native_present_available &&
+         !host_display_needs_pixel_frame()) {
+         auto result = dev->d3d9_device->present_handoff(srs, drs);
++        if (tracing) handoff = fable_spikes::stamp();
+         if (result.status.code == recomp::d3d::StatusCode::Ok) {
+             presented = host_display_present_owned_texture(
+                 result.handoff.texture, (int)result.handoff.width, (int)result.handoff.height,
+@@ -1123,6 +1130,7 @@
+                 [](void *lease) {
+                     recomp::d3d::release_present_lease(reinterpret_cast<size_t>(lease));
+                 });
++            if (tracing) handed = fable_spikes::stamp();
+             if (presented) {
+                 dev->d3d9_device->commit_present();
+                 gdi_present_external(dev->id, dev->hwnd, (int)result.handoff.width,
+@@ -1163,8 +1171,12 @@
+     const int refreshes = interval == 0x80000000u ? 0 :
+         interval >= 8u ? 4 : interval >= 4u ? 3 : interval == 2u ? 2 : 1;
+     const double delay = host_present_refresh_delay(refreshes);
++    const auto slept = tracing ? fable_spikes::stamp() : 0;
+     if (delay > 0)
+         guest_sleep_ms((uint32_t)(delay * 1000.0));
++    if (tracing && presented)
++        fable_spikes::application_present(begin, cpu_begin, handoff, handed, slept, interval,
++                                          present_params.fullscreen_refresh_rate);
+     com_ret(c, D3D_OK9);
+ }
+
+--- a/host/present_thread.cpp
++++ b/host/present_thread.cpp
+@@ -1,5 +1,6 @@
+ #include "page_overlay.h"
+ #include "gpu/fable_pacing.h"
++#include "gpu/fable_spikes.h"
+ #include "gpu/metal_display_link.h"
+ #include "metal_display_clock.h"
+ #include "game_config.h"
+@@ -456,6 +457,11 @@
+         f->cls = cls;
+         f->had_draws = had_draws;
+         rc_frame_seal(f->state, now(), prefix_pending);
++        if (fable_spikes::trace()) {
++            fable_spikes::last_seal = id;
++            const auto time = fable_spikes::stamp();
++            fable_spikes::write(fable_spikes::Seal, id, time, time, mailbox.size(), timeline.size());
++        }
+         if (class_known && last_class != cls) {
+             ++epoch;
+             metric = {};
+@@ -922,7 +928,14 @@
+             s.sweep();
+         };
+         callbacks.select = [](void *opaque, double ts) noexcept -> void * {
++            const auto begin = fable_spikes::trace() ? fable_spikes::stamp() : 0;
+             auto *turn = static_cast<Service *>(opaque)->select_turn(ts);
++            if (begin && turn) {
++                const auto &f = turn->frame;
++                fable_spikes::selected = f->frame_id;
++                fable_spikes::write(fable_spikes::Select, f->frame_id, begin, fable_spikes::stamp(),
++                                    f->status().repeat, uint64_t(ts * 1e9));
++            }
+             if (turn && fable_pacing::trace()) {
+                 const auto &f = turn->frame;
+                 const auto state = f->status();
+@@ -937,7 +950,12 @@
+             return !f->pending_native || s.submit_native(f, std::move(f->pending_native));
+         };
+         callbacks.prepare = [](void *opaque, void *payload) noexcept {
+-            static_cast<Service *>(opaque)->prepare_turn(*static_cast<Turn *>(payload));
++            auto &turn = *static_cast<Turn *>(payload);
++            static_cast<Service *>(opaque)->prepare_turn(turn);
++            if (fable_spikes::trace()) {
++                const auto end = fable_spikes::stamp();
++                fable_spikes::write(fable_spikes::Prepare, turn.frame->frame_id, end, end);
++            }
+         };
+         callbacks.describe = [](void *opaque, void *payload, uint64_t drawable) noexcept {
+             return static_cast<Service *>(opaque)->describe_turn(*static_cast<Turn *>(payload),
+@@ -959,8 +977,13 @@
+                 HOST_PHASE_COMPOSITE,
+                 std::chrono::duration<double, std::milli>(Clock::now() - turn.started).count());
+             submitting_display_clock = &s.display_clock;
++            const auto begin = fable_spikes::trace() ? fable_spikes::stamp() : 0;
+             s.commit_present(turn.frame, {drawable}, {command});
+             submitting_display_clock = nullptr;
++            if (begin) {
++                fable_spikes::write(fable_spikes::Compose, turn.frame->frame_id, begin, fable_spikes::stamp());
++                fable_spikes::selected = 0;
++            }
+         };
+         callbacks.complete = [](void *opaque, void *payload, double ts,
+                                 uint8_t automatic) noexcept {
+--- a/host/performance_overlay.cpp
++++ b/host/performance_overlay.cpp
+@@ -1,4 +1,5 @@
+ #include "performance_overlay.h"
++#include "gpu/fable_spikes.h"
+
+ #include "../mods/mods_internal.h"
+
+@@ -46,6 +47,17 @@
+ // 50 ms scale and marks samples exceeding the selected frame budget.
+ void PerformanceOverlay::update(gpu::Device *device, const FramePacingSnapshot &s, int mode) {
+     const int used = mode == 2 ? height : 88;
++    if (fable_spikes::trace()) {
++        static thread_local uint64_t previous = 0;
++        const auto now = fable_spikes::stamp();
++        if (now - previous >= 250000000) {
++            previous = now;
++            const auto red = std::count_if(s.intervals_ms.begin(), s.intervals_ms.end(),
++                                            [](double ms) { return ms > 20.0; });
++            fable_spikes::write(fable_spikes::Graph, fable_spikes::selected, now, now,
++                                uint64_t(s.new_fps * 1000), uint64_t(s.display_fps * 1000), red);
++        }
++    }
+     pixels_.assign(size_t(width) * used * 4, 0);
+     Canvas c{pixels_, width, used};
+     c.fill(0, 0, width, used, 6, 9, 15, 224);
+--- a/graphics/d3d8-wgpu/src/d3d9/draw.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw.rs
+@@ -61,6 +61,14 @@
+             end();
+         }
+     }
++}
++
++type FrameTrace = extern "C" fn(u64, u64, u64, u64, u64, u64, u64);
++static FRAME_TRACE: std::sync::OnceLock<FrameTrace> = std::sync::OnceLock::new();
++
++#[unsafe(no_mangle)]
++pub extern "C" fn recomp_set_d3d9_frame_trace(trace: FrameTrace) {
++    let _ = FRAME_TRACE.set(trace);
+ }
+
+ fn trace_compilation() -> bool {
+@@ -2010,6 +2018,7 @@
+     interpreter_draws: u64,
+     interpreter_frame: uber::FrameCounters,
+     measured_draws: u64,
++    fable_flush_ns: u64,
+     draw_cpu_ms: f64,
+     geometry_cpu_ms: f64,
+     specialization_cpu_ms: f64,
+@@ -2065,6 +2074,13 @@
+     }
+
+     pub(crate) fn end_frame(&mut self, gpu: &D3d9Gpu) {
++        if let Some(trace) = FRAME_TRACE.get() {
++            trace(self.frame, u64::from(self.measured_draws),
++                  (self.draw_cpu_ms * 1.0e6) as u64, (self.geometry_cpu_ms * 1.0e6) as u64,
++                  (self.module_ms * 1.0e6) as u64, (self.pipeline_ms * 1.0e6) as u64,
++                  self.fable_flush_ns);
++            self.fable_flush_ns = 0;
++        }
+         stats::end_frame();
+         self.memo_capture.end_frame(self.frame);
+         if uber::hybrid(gpu) {
+@@ -2834,7 +2850,8 @@
+     objects: &super::shader::D3d9Objects,
+     snapshot: &DrawSnapshot,
+ ) -> Result<(), RenderError> {
+-    let draw_started = (trace_compilation() || stats::enabled()).then(Instant::now);
++    let draw_started =
++        (trace_compilation() || stats::enabled() || FRAME_TRACE.get().is_some()).then(Instant::now);
+     if let Some(compiler) = &mut draw.compiler {
+         let ready = compiler.publish(draw.frame)?;
+         if !ready.is_empty() {
+@@ -2958,7 +2975,7 @@
+     }
+     let selection = uber::select(gpu, draw, state, snapshot, vs, ps)?;
+     let covered = selection.family.is_some();
+-    let geometry_started = trace_compilation().then(Instant::now);
++    let geometry_started = (trace_compilation() || FRAME_TRACE.get().is_some()).then(Instant::now);
+     let mut linked_inputs = std::mem::take(&mut draw.linked);
+     let mut ff_uniforms = std::mem::take(&mut draw.ff_uniforms);
+     let ff_key = if vs.is_none() {
+@@ -4041,7 +4058,12 @@
+     if draw.batch.draws.is_empty() {
+         return Ok(());
+     }
+-    match gpu.validate("DrawFlush", || flush_inner(gpu, draw, queries)) {
++    let started = FRAME_TRACE.get().map(|_| Instant::now());
++    let result = gpu.validate("DrawFlush", || flush_inner(gpu, draw, queries));
++    if let Some(t) = started {
++        draw.fable_flush_ns += t.elapsed().as_nanos() as u64;
++    }
++    match result {
+         Ok(()) => Ok(()),
+         Err(error) => {
+             draw.discard_batch();
+--- a/host/gpu/fable_pacing_layer.h
++++ b/host/gpu/fable_pacing_layer.h
+@@ -3,11 +3,41 @@
+ #import <Metal/Metal.h>
+ #import <QuartzCore/CAMetalLayer.h>
+ #include "fable_pacing.h"
++#include "fable_spikes.h"
++
++extern "C" void recomp_set_metal_command_trace(void (*)(const void *, uint32_t));
++extern "C" void recomp_set_d3d9_frame_trace(void (*)(uint64_t, uint64_t, uint64_t, uint64_t,
++                                                      uint64_t, uint64_t, uint64_t));
++static void fable_observe_command(const void *opaque, uint32_t kind) {
++    id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)opaque;
++    const auto selected = fable_spikes::selected;
++    const auto submitted = fable_spikes::stamp();
++    const auto thread = fable_spikes::thread_id();
++    // Read GPUStartTime and GPUEndTime only after Metal reports completion.
++    // The presentation command is independent of the D3D9 draw commands.
++    [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
++        const auto start = uint64_t(completed.GPUStartTime * 1e9);
++        const auto end = uint64_t(completed.GPUEndTime * 1e9);
++        fable_spikes::write(fable_spikes::GPU, selected, start, end, submitted,
++                            kind, completed.status, thread);
++    }];
++}
++static void fable_observe_draws(uint64_t batch, uint64_t draws, uint64_t draw_ns,
++                                uint64_t geometry_ns, uint64_t module_ns, uint64_t pipeline_ns,
++                                uint64_t flush_ns) {
++    const auto time = fable_spikes::stamp();
++    fable_spikes::write(fable_spikes::Draw, batch, time, time, draws, draw_ns, geometry_ns);
++    fable_spikes::write(fable_spikes::Shader, batch, time, time, module_ns, pipeline_ns, flush_ns);
++}
+
+ extern "C" void recomp_set_metal_drawable_trace(void (*)(const void *));
+ static void fable_observe_drawable(const void *opaque) {
+     id<CAMetalDrawable> drawable = (__bridge id<CAMetalDrawable>)opaque;
+     const auto frame = fable_pacing::current;
++    if (fable_spikes::trace()) {
++        const auto ts = fable_spikes::stamp();
++        fable_spikes::write(fable_spikes::Drawable, frame.id, ts, ts, frame.repeat);
++    }
+     const NSInteger width = drawable.texture.width, height = drawable.texture.height;
+     const BOOL sync = drawable.layer.displaySyncEnabled;
+     NSString *deviceName = drawable.texture.device.name;
+@@ -27,4 +57,8 @@
+
+ static void fable_observe_surface() {
+     if (fable_pacing::trace()) recomp_set_metal_drawable_trace(fable_observe_drawable);
++    if (fable_spikes::trace()) {
++        recomp_set_metal_command_trace(fable_observe_command);
++        recomp_set_d3d9_frame_trace(fable_observe_draws);
++    }
+ }

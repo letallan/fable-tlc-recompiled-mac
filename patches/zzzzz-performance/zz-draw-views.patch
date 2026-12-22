@@ -1,0 +1,341 @@
+--- a/graphics/d3d8-wgpu/src/d3d9/draw.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw.rs
+@@ -339,11 +339,13 @@
+     pub streams: Streams,
+ }
+
+-pub(crate) struct DrawSnapshot {
++// These views remain owned by the device caches for the duration of execute.
++// Only queued work or a persistent memo needs to retain its own GPU handles.
++pub(crate) struct DrawSnapshot<'a> {
+     pub command: DrawCommand,
+-    pub target: SurfaceView,
+-    pub depth: Option<SurfaceView>,
+-    pub textures: BoundTextures,
++    pub target: &'a SurfaceView,
++    pub depth: &'a Option<SurfaceView>,
++    pub textures: &'a BoundTextures,
+ }
+
+ type LinkKey = (u32, u32, bool);
+@@ -2594,7 +2596,7 @@
+     ps: Option<&super::shader::ShaderRecord>,
+     ff_key: Option<[u32; 5]>,
+     ff_uniform_count: u32,
+-    snapshot: &DrawSnapshot,
++    snapshot: &DrawSnapshot<'_>,
+     target: (wgpu::TextureFormat, u32),
+     depth: Option<(wgpu::TextureFormat, u32)>,
+     raw_inputs: IntegerInputs,
+@@ -2604,7 +2606,7 @@
+             ShaderOrigin::Guest(v.key.clone()),
+             &v.program,
+             state,
+-            &snapshot.textures,
++            snapshot.textures,
+             raw_inputs,
+         )?;
+         (key, Some(settings))
+@@ -2625,7 +2627,7 @@
+             None,
+         )
+     } else {
+-        (fixed_function_key(false, state, &snapshot.textures), None)
++        (fixed_function_key(false, state, snapshot.textures), None)
+     };
+     let trace_vertex = trace_compilation().then(|| trace::stage(&vertex_key));
+     let vertex_source = draw.source(vertex_key, || {
+@@ -2650,12 +2652,12 @@
+             ShaderOrigin::Guest(p.key.clone()),
+             &p.program,
+             state,
+-            &snapshot.textures,
++            snapshot.textures,
+             IntegerInputs::default(),
+         )?;
+         (key, Some(settings))
+     } else {
+-        (fixed_function_key(true, state, &snapshot.textures), None)
++        (fixed_function_key(true, state, snapshot.textures), None)
+     };
+     let trace_pixel = trace_compilation().then(|| trace::stage(&pixel_key));
+     let pixel_source = draw.source(pixel_key, || {
+@@ -2668,7 +2670,7 @@
+         }
+         Ok(ShaderRecipe::Source(
+             shading_source(
+-                ff_fragment_source(state, &snapshot.textures)?,
++                ff_fragment_source(state, snapshot.textures)?,
+                 rs(state, 9) == 1,
+             )
+             .into(),
+@@ -2767,7 +2769,7 @@
+         raw_inputs,
+         target,
+         depth,
+-        textures: snapshot.textures.clone(),
++        textures: (*snapshot.textures).clone(),
+         bindings: bindings.into(),
+         vs_count,
+         ps_count,
+@@ -2809,7 +2811,7 @@
+ fn pipeline_descriptor(
+     gpu: &D3d9Gpu,
+     state: &D3d9State,
+-    snapshot: &DrawSnapshot,
++    snapshot: &DrawSnapshot<'_>,
+     topology: wgpu::PrimitiveTopology,
+     strip_index_format: Option<wgpu::IndexFormat>,
+ ) -> Result<PipelineDescriptor, RenderError> {
+@@ -2848,7 +2850,7 @@
+     queries: &mut D3d9Queries,
+     state: &D3d9State,
+     objects: &super::shader::D3d9Objects,
+-    snapshot: &DrawSnapshot,
++    snapshot: &DrawSnapshot<'_>,
+ ) -> Result<(), RenderError> {
+     let draw_started =
+         (trace_compilation() || stats::enabled() || FRAME_TRACE.get().is_some()).then(Instant::now);
+@@ -3265,7 +3267,7 @@
+         for id in [7, 14, 15, 19, 20, 22, 23, 24, 25, 27, 137, 162, 168, 174] {
+             eprintln!("[d3d9-trace] rs[{id}]={}", rs(state, id));
+         }
+-        for texture in &snapshot.textures {
++        for texture in snapshot.textures {
+             if texture.stage >= 8 {
+                 eprintln!(
+                     "[d3d9-trace] sampler={} id={} size={}x{} format={} lod={}",
+@@ -3348,7 +3350,7 @@
+     let memo_trace_keys = memo_trace::enabled().then(|| {
+         memo_trace::keys(
+             state,
+-            &snapshot.textures,
++            snapshot.textures,
+             &(
+                 ff_key,
+                 raw_inputs,
+@@ -3368,7 +3370,7 @@
+         raw_inputs,
+         target: target_key,
+         depth: depth_key,
+-        textures: &snapshot.textures,
++        textures: snapshot.textures,
+     });
+     let memo_hit = memo.is_some();
+     let (mut memo, memo_slot) = match memo {
+@@ -3714,7 +3716,7 @@
+                 let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                 Ok((texture, view))
+             })?;
+-            let source = snapshot.target.clone();
++            let source = (*snapshot.target).clone();
+             let copy_source = source.clone();
+             let copy_texture = texture.clone();
+             gpu.record_async(move |encoder, _| {
+@@ -3943,7 +3945,7 @@
+     gpu: &D3d9Gpu,
+     draw: &mut D3d9DrawState,
+     queries: &mut D3d9Queries,
+-    snapshot: &DrawSnapshot,
++    snapshot: &DrawSnapshot<'_>,
+     bindings: &Arc<[PendingTexture]>,
+ ) -> Result<Arc<[PendingTexture]>, RenderError> {
+     let bound = |target: &wgpu::Texture| {
+--- a/graphics/d3d8-wgpu/src/d3d9/state.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/state.rs
+@@ -1214,6 +1214,14 @@
+         Ok(())
+     }
+
++    pub(super) fn texture_slots(&self) -> &[u32; MAX_SAMPLERS] {
++        &self.textures
++    }
++
++    pub(super) fn stream_slots(&self) -> &[StreamSource; MAX_STREAMS] {
++        &self.streams
++    }
++
+     pub fn texture(&self, stage: u32) -> Result<u32, RenderError> {
+         if stage as usize >= MAX_SAMPLERS {
+             return Err(invalid(
+--- a/graphics/d3d8-wgpu/src/d3d9.rs
++++ b/graphics/d3d8-wgpu/src/d3d9.rs
+@@ -276,8 +276,15 @@
+
+ struct DrawTextures {
+     epoch: u64,
+-    bindings: [Option<CachedBinding>; state::MAX_SAMPLERS],
++    // Dense list in stage order, matched by both slot number and resource.
++    active: draw::BoundTextures,
++    bindings: [Option<ActiveBinding>; state::MAX_SAMPLERS],
+     by_id: FastMap<u32, CachedBinding>,
++}
++
++struct ActiveBinding {
++    id: u32,
++    lod: Option<Arc<AtomicU32>>,
+ }
+
+ #[derive(Clone)]
+@@ -4812,59 +4819,56 @@
+ fn bound_textures_cached(
+     device: &D3d9Device,
+     textures: &mut DrawTextures,
+-) -> Result<draw::BoundTextures, RenderError> {
+-    let DrawTextures {
+-        bindings: cache,
+-        by_id,
+-        ..
+-    } = textures;
+-    let mut out = draw::BoundTextures::new();
+-    for stage in 0..state::MAX_SAMPLERS as u32 {
+-        let id = device.state.texture(stage)?;
++) -> Result<(), RenderError> {
++    let DrawTextures { active, bindings, by_id, .. } = textures;
++    let mut slot = 0;
++    for (stage, &id) in device.state.texture_slots().iter().enumerate() {
+         if id == 0 {
+             continue;
+         }
++        let stage = stage as u32;
+         require_unlocked(device, id, "Draw texture")?;
+-        let cached = match cache[stage as usize].take() {
+-            Some(mut cached) if cached.id == id => {
+-                stats::record(|s| s.texture_hits += 1);
+-                if let Some(lod) = &cached.lod {
+-                    cached.binding.lod = lod.load(Ordering::Acquire);
++        let same = bindings[slot].as_ref().is_some_and(|b| b.id == id)
++            && active[slot].stage == stage;
++        if same {
++            stats::record(|s| s.texture_hits += 1);
++        } else {
++            stats::record(|s| {
++                if bindings[slot].is_some() {
++                    s.texture_changed_misses += 1;
++                } else {
++                    s.texture_cold_misses += 1;
+                 }
+-                cached
++            });
++            let mut cached = match by_id.get(&id) {
++                Some(known) => known.clone(),
++                None => {
++                    let resolved = resolve_binding(device, id, stage)?;
++                    if by_id.len() >= 4096 {
++                        by_id.clear();
++                    }
++                    by_id.insert(id, resolved.clone());
++                    resolved
++                }
++            };
++            cached.binding.stage = stage;
++            bindings[slot] = Some(ActiveBinding { id: cached.id, lod: cached.lod });
++            if slot < active.len() {
++                active[slot] = cached.binding;
++            } else {
++                active.push(cached.binding);
+             }
+-            previous => {
+-                stats::record(|s| {
+-                    if previous.is_some() {
+-                        s.texture_changed_misses += 1;
+-                    } else {
+-                        s.texture_cold_misses += 1;
+-                    }
+-                });
+-                match by_id.get(&id) {
+-                    Some(known) => {
+-                        let mut known = known.clone();
+-                        known.binding.stage = stage;
+-                        if let Some(lod) = &known.lod {
+-                            known.binding.lod = lod.load(Ordering::Acquire);
+-                        }
+-                        known
+-                    }
+-                    None => {
+-                        let resolved = resolve_binding(device, id, stage)?;
+-                        if by_id.len() >= 4096 {
+-                            by_id.clear();
+-                        }
+-                        by_id.insert(id, resolved.clone());
+-                        resolved
+-                    }
+-                }
+-            }
+-        };
+-        out.push(cached.binding.clone());
+-        cache[stage as usize] = Some(cached);
+-    }
+-    Ok(out)
++        }
++        if let Some(lod) = bindings[slot].as_ref().and_then(|b| b.lod.as_ref()) {
++            active[slot].lod = lod.load(Ordering::Acquire);
++        }
++        slot += 1;
++    }
++    for old in &mut bindings[slot..active.len()] {
++        *old = None;
++    }
++    active.truncate(slot);
++    Ok(())
+ }
+
+ fn collect_streams(
+@@ -4872,8 +4876,8 @@
+     state: &state::D3d9State,
+ ) -> Result<draw::Streams, RenderError> {
+     let mut out = draw::Streams::new();
+-    for stream in 0..state::MAX_STREAMS as u32 {
+-        let source = state.stream_source(stream)?;
++    for (stream, &source) in state.stream_slots().iter().enumerate() {
++        let stream = stream as u32;
+         if source.buffer == 0 {
+             continue;
+         }
+@@ -5000,20 +5004,19 @@
+             });
+             Box::new(DrawTextures {
+                 epoch: device.registry_epoch,
++                active: draw::BoundTextures::new(),
+                 bindings: Default::default(),
+                 by_id: Default::default(),
+             })
+         }
+     };
+-    let bindings = bound_textures_cached(device, &mut textures)?;
++    bound_textures_cached(device, &mut textures)?;
+     let snapshot = draw::DrawSnapshot {
+         command,
+-        target: views.target.clone(),
+-        depth: views.depth.clone(),
+-        textures: bindings,
+-    };
+-    device.draw_views = Some(views);
+-    device.draw_textures = Some(textures);
++        target: &views.target,
++        depth: &views.depth,
++        textures: &textures.active,
++    };
+     let gpu = device
+         .d3d9_gpu
+         .as_ref()
+@@ -5021,14 +5024,17 @@
+     if gpu.is_physical() {
+         return Err(RenderError::new("Draw", gpu.loss().physical_message()));
+     }
+-    draw::execute(
++    let result = draw::execute(
+         gpu,
+         &mut device.draw,
+         &mut device.queries,
+         &device.state,
+         &device.objects,
+         &snapshot,
+-    )?;
++    );
++    device.draw_views = Some(views);
++    device.draw_textures = Some(textures);
++    result?;
+     mark_draw_fresh(device);
+     Ok(())
+ }

@@ -1,0 +1,479 @@
+--- /dev/null
++++ b/dx/fable_point_shader.h
+@@ -0,0 +1,101 @@
++#pragma once
++#include <array>
++#include <cstdint>
++#include <vector>
++
++// Translate the programmable D3D9 point-size output and preserve the original
++// shader's clip position, colors and texture coordinates. The expanded form
++// receives two extra TEXCOORD inputs supplied by the point-list draw adapter.
++namespace fable_points {
++struct Shader {
++    std::vector<uint32_t> normal, square, sprite;
++    unsigned corner_usage = 0, limits_usage = 0;
++    size_t original_words = 0;
++};
++
++inline int operands(unsigned op) {
++    switch (op) {
++    case 0: return 0;
++    case 1: case 6: case 7: case 14: case 15: case 16: case 19: case 31: case 78: case 79: return 2;
++    case 2: case 3: case 5: case 8: case 9: case 10: case 11: case 12: case 13: case 17:
++    case 20: case 21: case 22: case 23: case 24: return 3;
++    case 4: case 18: return 4;
++    case 81: return 5;
++    default: return -1;
++    }
++}
++
++inline unsigned reserve(uint32_t &used, unsigned limit) {
++    for (unsigned i = 0; i < limit; ++i)
++        if (!(used & (1u << i))) { used |= 1u << i; return i; }
++    return limit;
++}
++
++inline Shader lower(const std::vector<uint32_t> &guest) {
++    if (guest.empty() || guest[0] != 0xfffe0101u) return {};
++    uint32_t temps = 0, inputs = 0, texcoords = 0;
++    bool has_size = false, has_position = false;
++    size_t end = 1;
++    while (end < guest.size() && guest[end] != 0xffffu) {
++        const uint32_t token = guest[end++];
++        const unsigned op = token & 65535;
++        int n = op == 0xfffe ? int((token >> 16) & 32767) : operands(op);
++        if (n < 0 || size_t(n) > guest.size() - end) return {};
++        if (op == 31 && (guest[end] & 31) == 5)
++            texcoords |= 1u << ((guest[end] >> 16) & 15);
++        for (int j = (op == 31); op != 0xfffe && j < n && (op != 81 || j == 0); ++j) {
++            uint32_t word = guest[end+j];
++            unsigned kind = (word >> 28) & 7, index = word & 2047;
++            if (index < 32 && kind == 0) temps |= 1u << index;
++            if (index < 32 && kind == 1) inputs |= 1u << index;
++        }
++        if (op != 31 && op != 0xfffe && n > 0) {
++            const uint32_t reg = guest[end] & 0xf00007ffu;
++            has_size |= reg == 0xc0000002u; has_position |= reg == 0xc0000000u;
++        }
++        end += n;
++    }
++    if (!has_size || !has_position || end == guest.size()) return {};
++    Shader result;
++    unsigned pos=reserve(temps,12), size=reserve(temps,12);
++    unsigned corner=reserve(inputs,16), limits=reserve(inputs,16);
++    result.corner_usage=reserve(texcoords,16); result.limits_usage=reserve(texcoords,16);
++    if (size==12 || limits==16 || result.limits_usage==16) return {};
++    result.original_words=end+1;
++    result.normal={guest.front()};
++    result.square={guest.front(),31,0x80000005u|(result.corner_usage<<16),0x900f0000u|corner,
++                                31,0x80000005u|(result.limits_usage<<16),0x900f0000u|limits};
++    for (size_t i=1;i<end;) {
++        const uint32_t token=guest[i]; unsigned op=token&65535;
++        size_t n=op==0xfffe ? (token>>16)&32767 : unsigned(operands(op));
++        size_t a=result.normal.size(), b=result.square.size();
++        result.normal.insert(result.normal.end(),guest.begin()+i,guest.begin()+i+1+n);
++        result.square.insert(result.square.end(),guest.begin()+i,guest.begin()+i+1+n);
++        if (op!=0xfffe && op!=31 && n) {
++            uint32_t d=guest[i+1],reg=d&0xf00007ffu;
++            if (reg==0xc0000002u) result.normal[a+1]=result.square[b+1]=(d&~0x700007ffu)|size;
++            if (reg==0xc0000000u) result.square[b+1]=(d&~0x700007ffu)|pos;
++        }
++        i+=1+n;
++    }
++    result.normal.push_back(0xffff);
++    const uint32_t scalar=0x80010000u|size, scalar_x=0x80000000u|size;
++    const uint32_t p=0x80e40000u|pos, vertex=0x90e40000u|corner;
++    result.square.insert(result.square.end(),{
++        11,scalar,scalar_x,0x90000000u|limits,    // max(size, min)
++        10,scalar,scalar_x,0x90550000u|limits,    // min(size, max)
++        5,scalar,scalar_x,0x80ff0000u|pos,        // scale by homogeneous W
++        4,0x80030000u|pos,vertex,scalar_x,p,     // clip.xy += signed corner * size * W
++        1,0xc00f0000u,p,
++    });
++    result.sprite=result.square;
++    for (uint32_t t=0;t<8;++t) {
++        // Original xy is replaced by the corner's UV. The other coordinates
++        // are the homogeneous 2D defaults z=0 and w=1.
++        result.sprite.insert(result.sprite.end(),{1,0xe0030000u|t,0x90ee0000u|corner,
++                                                  1,0xe00c0000u|t,0x90e40000u|limits});
++    }
++    result.square.push_back(0xffff); result.sprite.push_back(0xffff);
++    return result;
++}
++} // namespace fable_points
+--- /dev/null
++++ b/dx/fable_point_draw.h
+@@ -0,0 +1,161 @@
++#pragma once
++// Included next to the D3D9 draw shims, after their state and resource helpers.
++namespace fable_points {
++using Status = recomp::d3d::Status;
++using Element = recomp::d3d::D3d9VertexElement;
++using Code = recomp::d3d::StatusCode;
++inline Status failure(const char *why) {
++    return {Code::InvalidArgument, rust::String(why), {}};
++}
++inline const Shader *bound(D3d9HostDevice &host, uint32_t primitive) {
++    if (primitive != 1) return nullptr;
++    auto it = fable_programs().find(host.live_bindings[33]);
++    if (it == fable_programs().end() || it->second.point.normal.empty()) return nullptr;
++    return &it->second.point;
++}
++struct Range {
++    uint32_t object = 0, offset = 0, stride = 0, extent = 0;
++    std::vector<uint8_t> bytes;
++};
++inline Status read_range(Range &range, uint32_t first, uint32_t count) {
++    const uint64_t start = uint64_t(range.offset) + uint64_t(range.stride) * first;
++    const uint64_t size = uint64_t(range.stride) * (count - 1) + range.extent;
++    ComObj *buffer = com_get(range.object);
++    if (!buffer || !buffer->d3d9_resource || !buffer->d3d9_resource->guest_buffer ||
++        start > UINT32_MAX || size > UINT32_MAX || !size)
++        return failure("invalid point list vertex buffer range");
++    auto &resource = *buffer->d3d9_resource;
++    auto callbacks = guest_memory_callbacks();
++    auto cb = reinterpret_cast<uintptr_t>(&callbacks);
++    const uint32_t out = heap_alloc(24, true, 4);
++    if (!out) return {Code::OutOfMemory, rust::String("point-list staging"), {}};
++    auto status = recomp::d3d::guest_buffer_descriptor(*resource.value, cb, out, true);
++    if (d3d_bridge_ok(status)) {
++        const uint32_t usage = rd32(out + 8);
++        // WRITEONLY excludes a READONLY Lock. A regular lock on its CPU
++        // backing preserves the bytes; release it before the rendering call.
++        const uint32_t flags = (usage & 8u) ? 0u : 0x10u;
++        status = recomp::d3d::guest_buffer_lock(**resource.guest_buffer, d3d9_buffer_budget(),
++            *resource.value, cb, uint32_t(start), uint32_t(size), out, flags);
++        if (d3d_bridge_ok(status)) {
++            const uint32_t ptr = rd32(out);
++            if (gm_valid(ptr, uint32_t(size)))
++                range.bytes.assign(gm_ptr(ptr), gm_ptr(ptr) + size);
++            status = recomp::d3d::guest_buffer_unlock(**resource.guest_buffer, d3d9_buffer_budget(),
++                                                     *resource.value, cb);
++            if (d3d_bridge_ok(status) && range.bytes.size() != size)
++                status = failure("invalid point-list backing memory");
++        }
++    }
++    heap_free(out);
++    return status;
++}
++
++inline Status draw(D3d9HostDevice &host, const Shader &program, uint32_t first, uint32_t count,
++                   const uint8_t *up, size_t up_length, uint32_t up_stride) {
++    auto decl = host.vertex_declaration();
++    if (!d3d_bridge_ok(decl.status)) return std::move(decl.status);
++    auto elements = host.declaration_elements(decl.value);
++    if (!d3d_bridge_ok(elements.status)) return std::move(elements.status);
++    auto vp = host.viewport();
++    if (!d3d_bridge_ok(vp.status)) return std::move(vp.status);
++    if (!vp.viewport.width || !vp.viewport.height || !count) return failure("invalid point draw");
++    auto min_state = host.render_state(155), max_state = host.render_state(166);
++    auto sprite_state = host.render_state(156);
++    if (!d3d_bridge_ok(min_state.status)) return std::move(min_state.status);
++    if (!d3d_bridge_ok(max_state.status)) return std::move(max_state.status);
++    if (!d3d_bridge_ok(sprite_state.status)) return std::move(sprite_state.status);
++    float minimum, maximum;
++    memcpy(&minimum, &min_state.value, 4); memcpy(&maximum, &max_state.value, 4);
++    if (!std::isfinite(minimum) || !std::isfinite(maximum)) return failure("invalid point-size bounds");
++    maximum = std::clamp(maximum, 0.f, 64.f);
++    minimum = std::clamp(minimum, 0.f, maximum);
++    // The programmable oPts is already in post-transform screen-space pixels.
++    const std::array<float, 4> bounds{minimum, maximum, 0, 1};
++    const auto &shader = sprite_state.value ? program.sprite : program.square;
++    std::vector<Element> layout;
++    std::array<Range, 16> streams{};
++    const unsigned widths[] = {4,8,12,16,4,4,4,8,4,4,8,4,8,4,4,4,8};
++    struct Copy { unsigned stream, offset, to, width; };
++    std::vector<Copy> copies;
++    uint32_t stride = 0;
++    for (auto e : elements.elements) {
++        if (e.stream == 255) break;
++        if (e.stream >= streams.size() || e.element_type >= std::size(widths) || (up && e.stream))
++            return failure("invalid declaration for point rendering");
++        unsigned width = widths[e.element_type];
++        auto &stream = streams[e.stream];
++        stream.extent = std::max(stream.extent, unsigned(e.offset) + width);
++        copies.push_back({e.stream, e.offset, stride, width});
++        e.stream = 0; e.offset = uint16_t(stride); stride += width; layout.push_back(e);
++    }
++    for (unsigned i = 0; i < streams.size(); ++i) {
++        auto &stream = streams[i];
++        if (!stream.extent) continue;
++        if (up) { stream.stride = up_stride; continue; }
++        auto bound = host.stream_source(i);
++        if (!d3d_bridge_ok(bound.status)) return std::move(bound.status);
++        stream.object = bound.buffer; stream.offset = bound.offset; stream.stride = bound.stride;
++    }
++    uint32_t corner_offset = stride;
++    layout.push_back({0, uint16_t(stride), 3, 0, 5, uint8_t(program.corner_usage)}); stride += 16;
++    layout.push_back({0, uint16_t(stride), 3, 0, 5, uint8_t(program.limits_usage)}); stride += 16;
++    layout.push_back({255,0,17,0,0,0});
++    auto new_decl = host.create_vertex_declaration({layout.data(),layout.size()});
++    if (!d3d_bridge_ok(new_decl.status)) return std::move(new_decl.status);
++    auto vs = host.create_shader(false,{shader.data(),shader.size()});
++    if (!d3d_bridge_ok(vs.status)) { host.destroy_declaration(new_decl.value); return std::move(vs.status); }
++    auto saved = host.create_state_block(1); // D3DSBT_ALL
++    auto status = std::move(saved.status);
++    if (d3d_bridge_ok(status)) {
++        status = host.set_vertex_declaration(new_decl.value);
++        if (d3d_bridge_ok(status)) status = host.set_shader(false,vs.value);
++        if (d3d_bridge_ok(status)) status = host.set_render_state(22,1); // points have no back faces
++        if (d3d_bridge_ok(status)) status = host.set_render_state(8,3);  // fill both triangles
++        constexpr unsigned corners[6][2]={{0,0},{1,0},{0,1},{0,1},{1,0},{1,1}};
++        constexpr uint32_t batch_limit=256;
++        for (uint32_t drawn=0; d3d_bridge_ok(status) && drawn<count;) {
++            const uint32_t n=std::min(batch_limit,count-drawn);
++            if (uint64_t(first)+drawn+n-1>UINT32_MAX) { status=failure("point index overflow"); break; }
++            for (auto &stream : streams) {
++                if (!up && stream.extent) {
++                    status = read_range(stream,first+drawn,n);
++                    if (!d3d_bridge_ok(status)) break;
++                }
++            }
++            if (!d3d_bridge_ok(status)) break;
++            std::vector<uint8_t> vertices(size_t(n)*6*stride);
++            for (uint32_t i=0;i<n && d3d_bridge_ok(status);++i) {
++                auto *base=vertices.data()+size_t(i)*6*stride;
++                for (const auto &field : copies) {
++                    const auto &stream=streams[field.stream];
++                    const size_t offset=(up?size_t(first)+drawn+i:i)*stream.stride+field.offset;
++                    const size_t length=up?up_length:stream.bytes.size();
++                    if (offset>length || field.width>length-offset) {
++                        status=failure("point vertex exceeds input stream"); break;
++                    }
++                    memcpy(base+field.to,(up?up:stream.bytes.data())+offset,field.width);
++                }
++                for (unsigned k=0;k<6;++k) {
++                    auto *row=base+k*stride;
++                    if(k) memcpy(row,base,corner_offset);
++                    float u=float(corners[k][0]), v=float(corners[k][1]);
++                    const std::array<float,4> corner{(2*u-1)/vp.viewport.width,
++                        (1-2*v)/vp.viewport.height,u,v};
++                    memcpy(row+corner_offset,corner.data(),16);
++                    memcpy(row+corner_offset+16,bounds.data(),16);
++                }
++            }
++            if (d3d_bridge_ok(status))
++                status = host.draw_primitive_up(4,n*2,{vertices.data(),vertices.size()},stride);
++            drawn+=n;
++        }
++        auto restore=host.apply_state_block(saved.value);
++        if(d3d_bridge_ok(status)) status=std::move(restore);
++        host.destroy_state_block(saved.value);
++        if (up && d3d_bridge_ok(status)) status=host.set_stream_source(0,0,0,0);
++    }
++    host.destroy_shader(false,vs.value); host.destroy_declaration(new_decl.value);
++    return status;
++}
++} // namespace fable_points
+--- a/dx/d3d9.cpp
++++ b/dx/d3d9.cpp
+@@ -1,4 +1,5 @@
+ #include "fable_legacy_shader.h"
++#include "fable_point_shader.h"
+ #include "adapter_profiles.h"
+ #include "com.h"
+ #include "dx.h"
+@@ -613,6 +614,7 @@
+         return;
+     }
+     memcpy(gm_ptr(out), result.caps.data(), 304);
++    wr32(out + 176, 0x42800000u); // D3DCAPS9::MaxPointSize, 64 screen pixels
+     com_ret(c, D3D_OK9);
+ }
+ void D9_GetAdapterMonitor(X86 *c) {
+@@ -708,6 +710,7 @@
+         com_ret(c, bridge_result(c, result.status));
+         return;
+     }
++    dev->d3d9_device->set_render_state(166, 0x42800000u); // D3DRS_POINTSIZE_MAX
+     uint32_t view = com_view(dev, IF_D3DDEVICE9);
+     if (!view) {
+         com_release(dev);
+@@ -800,6 +803,8 @@
+     for (uint32_t id : ids.values)
+         dev->d3d9_device->commit_resource_reset(id, *com_get(id)->d3d9_resource);
+     result = dev->d3d9_device->finish_reset();
++    if (d3d_bridge_ok(result.status))
++        dev->d3d9_device->set_render_state(166, 0x42800000u);
+     d3d9_refresh_bindings(dev);
+ }
+ 
+@@ -994,8 +999,10 @@
+         com_ret(c, bridge_result(c, result.status));
+         return;
+     }
+-    if (result.caps.size() >= 304)
++    if (result.caps.size() >= 304) {
+         memcpy(gm_ptr(out), result.caps.data(), 304);
++        wr32(out + 176, 0x42800000u);
++    }
+     com_ret(c, D3D_OK9);
+ }
+ void Dev_EvictManagedResources(X86 *c) {
+@@ -5218,6 +5225,7 @@
+     std::vector<uint32_t> original;
+     int matrix_stage = -1;
+     unsigned matrix_register = 0;
++    fable_points::Shader point{};
+ };
+ static std::unordered_map<uint32_t, FableProgram> &fable_programs() {
+     static std::unordered_map<uint32_t, FableProgram> programs;
+@@ -5254,6 +5262,8 @@
+     }
+ };
+ 
++#include "fable_point_draw.h"
++
+ // (this, PrimitiveType, StartVertex, PrimitiveCount)
+ void Dev_DrawPrimitive(X86 *c) {
+     if (draw_worth_reporting())
+@@ -5272,7 +5282,10 @@
+     if (!d3d9_sync_locked_buffers(c, dev))
+         return;
+     FableBumpConstants bump(*dev->d3d9_device);
+-    recomp::d3d::Status status = dev->d3d9_device->draw_primitive(arg(c, 1), arg(c, 2), prim_count);
++    const auto *points = fable_points::bound(*dev->d3d9_device, arg(c, 1));
++    auto status = points ? fable_points::draw(*dev->d3d9_device, *points, arg(c, 2),
++                                               prim_count, nullptr, 0, 0)
++                         : dev->d3d9_device->draw_primitive(arg(c, 1), arg(c, 2), prim_count);
+     if (status.code == recomp::d3d::StatusCode::Ok)
+         d3d9_refresh_bindings(dev);
+     com_ret(c, bridge_result(c, status));
+@@ -5326,8 +5339,11 @@
+         return;
+     }
+     FableBumpConstants bump(*dev->d3d9_device);
+-    recomp::d3d::Status status = dev->d3d9_device->draw_primitive_up(
+-        arg(c, 1), prim_count, rust::Slice<const uint8_t>(gm_ptr(arg(c, 3)), bytes), arg(c, 4));
++    const auto *points = fable_points::bound(*dev->d3d9_device, arg(c, 1));
++    auto status = points ? fable_points::draw(*dev->d3d9_device, *points, 0, prim_count,
++                                               gm_ptr(arg(c, 3)), bytes, arg(c, 4))
++                         : dev->d3d9_device->draw_primitive_up(
++                               arg(c, 1), prim_count, {gm_ptr(arg(c, 3)), bytes}, arg(c, 4));
+     d3d9_refresh_bindings(dev);
+     com_ret(c, bridge_result(c, status));
+ }
+@@ -6753,8 +6769,10 @@
+     wr32(out, 0);
+     std::vector<uint32_t> code;
+     d3d9_stage_shader(arg(c, 1), code);
++    auto points = fable_points::lower(code);
++    const auto &backend = points.normal.empty() ? code : points.normal;
+     recomp::d3d::ValueResult result = dev->d3d9_device->create_shader(
+-        false, rust::Slice<const uint32_t>(code.data(), code.size()));
++        false, {backend.data(), backend.size()});
+     if (!d3d_bridge_ok(result.status)) {
+         com_ret(c, bridge_result(c, result.status));
+         return;
+@@ -6764,6 +6782,12 @@
+         dev->d3d9_device->destroy_shader(false, result.value);
+         com_ret(c, E_OUTOFMEMORY);
+         return;
++    }
++    if (!points.normal.empty()) {
++        code.resize(points.original_words);
++        auto &program = fable_programs()[o->id];
++        program.original = std::move(code);
++        program.point = std::move(points);
+     }
+     dev->d3d9_device->shader_views[result.value] = o->id;
+     com_ret(c, D3D_OK9);
+--- a/dx/tests/d3d9_guest_tests.cpp
++++ b/dx/tests/d3d9_guest_tests.cpp
+@@ -172,6 +172,83 @@
+     render(0,255,0);
+ }
+ 
++static void test_point_sprites(uint32_t dev) {
++    const uint32_t out = sc(0x600), code = sc(0x700), vertices = sc(0x900);
++    const uint32_t vs[] = {
++        0xfffe0101, 31,0x80000000,0x900f0000, 31,0x80000005,0x900f0001,
++        81,0xa00f0000,0x3f800000,0,0,0x3f800000,
++        1,0xc00f0000,0x90e40000, 1,0xc0010002,0x90000001,
++        1,0xd00f0000,0xa0e40000, 0xffff
++    };
++    memcpy(gm_ptr(code), vs, sizeof(vs));
++    check(call_method(dev,91,{code,out}) == 0, "create programmable point-size shader");
++    const uint32_t shader = rd32(out);
++    wr32(sc(0x620), sizeof(vs));
++    check(shader && call_method(shader,4,{sc(0x800), sc(0x620)}) == 0 &&
++          rd32(sc(0x620)) == sizeof(vs) && !memcmp(gm_ptr(sc(0x800)),vs,sizeof(vs)),
++          "return original programmable point-size bytecode");
++    check(call_method(dev,92,{shader}) == 0, "bind programmable point-size shader");
++    const uint32_t semantics[] = {0,3, 0x00100000,0x00050000, 255,17};
++    memcpy(gm_ptr(code), semantics, sizeof(semantics));
++    check(call_method(dev,86,{code,out}) == 0, "create programmable points vertex declaration");
++    const uint32_t declaration = rd32(out);
++    check(call_method(dev,87,{declaration}) == 0, "bind programmable points declaration");
++    auto pixel = [&](std::initializer_list<uint32_t> words) {
++        memcpy(gm_ptr(code),words.begin(),words.size()*4);
++        check(call_method(dev,106,{code,out}) == 0, "create point pixel shader");
++        const uint32_t ps = rd32(out);
++        check(call_method(dev,107,{ps}) == 0, "bind point pixel shader");
++        call_method(ps,2);
++    };
++    pixel({0xffff0101,1,0x800f0000,0x90e40000,0xffff});
++    const float pairs[] = {-0.5f,0,0.5f,1,2, 0.5f,0,0.5f,1,6};
++    memcpy(gm_ptr(vertices),pairs,sizeof(pairs));
++    auto render = [&](bool buffered, bool textured) {
++        check(call_method(dev,43,{0,0,1,0xff000000,0x3f800000,0}) == 0, "clear point target");
++        check(call_method(dev,41) == 0, "begin point scene");
++        check((buffered ? call_method(dev,81,{1,1,2}) : call_method(dev,83,{1,2,vertices,20})) == 0,
++              "draw two points of different sizes");
++        check(call_method(dev,42) == 0, "end point scene");
++        auto image = com_this(dev,IF_D3DDEVICE9)->d3d9_device->present({},{});
++        check(image.bytes.size() == 16*16*4, "read Metal point target");
++        if (image.bytes.size() != 16*16*4) return;
++        auto rgb = [&](unsigned x, unsigned y) {
++            const size_t i = 4*(y*16+x);
++            return (uint32_t(image.bytes[i])<<16) | (uint32_t(image.bytes[i+1])<<8) | image.bytes[i+2];
++        };
++        unsigned lit = 0;
++        for (unsigned y=0;y<16;++y)
++            for (unsigned x=0;x<16;++x) lit += rgb(x,y) != 0;
++        if(lit != 40) fprintf(stderr,"Point target contains %u illuminated pixels; expected 40\n",lit);
++        check(lit == 40 && rgb(3,7) && rgb(4,8) && rgb(9,5) && rgb(14,10) &&
++              !rgb(2,7) && !rgb(15,10), "Metal rasterizes a 2x2 and a 6x6 point");
++        if (textured)
++            check(rgb(10,6)==0xff0000 && rgb(13,6)==0x00ff00 &&
++                  rgb(10,9)==0x0000ff && rgb(13,9)==0xffffff,
++                  "point-sprite corners map the complete 2D texture");
++        check(call_method(dev,93,{out}) == 0 && rd32(out) == shader, "point draw restores guest shader");
++        call_method(rd32(out),2);
++    };
++    render(false,false);
++    check(call_method(dev,26,{60,8,0,1,out,0}) == 0, "create bound point buffer");
++    const uint32_t vb = rd32(out);
++    check(call_method(vb,11,{20,40,out,0}) == 0, "lock point vertex buffer");
++    memcpy(gm_ptr(rd32(out)),pairs,sizeof(pairs));
++    check(call_method(vb,12) == 0 && call_method(dev,100,{0,vb,0,20}) == 0, "bind point vertex buffer");
++    check(call_method(dev,23,{2,2,1,0,21,1,out,0}) == 0, "create point texture");
++    const uint32_t texture=rd32(out), lock=sc(0x620);
++    check(call_method(texture,19,{0,lock,0,0}) == 0, "lock point texture");
++    const uint32_t ptr=rd32(lock+4), pitch=rd32(lock);
++    wr32(ptr,0xffff0000); wr32(ptr+4,0xff00ff00);
++    wr32(ptr+pitch,0xff0000ff); wr32(ptr+pitch+4,0xffffffff);
++    check(call_method(texture,20,{0}) == 0 && call_method(dev,65,{0,texture}) == 0,
++          "bind point texture");
++    pixel({0xffff0101,66,0xb00f0000,1,0x800f0000,0xb0e40000,0xffff});
++    check(call_method(dev,57,{156,1}) == 0, "enable point sprites");
++    render(true,true);
++    for (uint32_t object : {shader,declaration,vb,texture}) call_method(object,2);
++}
++
+ int main() {
+     mem_init();
+     imports_init();
+@@ -187,6 +264,11 @@
+     uint32_t device = device_fixture(factory);
+     if (!device)
+         return 1;
++    if (getenv("FABLE_TEST_POINTS")) {
++        test_point_sprites(device);
++        printf("D3D9 programmable points: %d checks, %d failures\n", g_checks, g_failures);
++        return g_failures != 0;
++    }
+     if (getenv("FABLE_TEST_SHADERS")) {
+         test_legacy_shader(device);
+         printf("Legacy D3D9 shaders: %d checks, %d failures\n", g_checks, g_failures);

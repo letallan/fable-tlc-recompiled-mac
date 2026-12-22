@@ -1,0 +1,306 @@
+--- /dev/null
++++ b/graphics/d3d8-wgpu/src/d3d9/draw/lru.rs
+@@ -0,0 +1,150 @@
++use crate::fast_map::FastMap;
++
++const NONE: usize = usize::MAX;
++
++// Keep usage order separate from fingerprint order. A hash can have several
++// valid memo variants. Hits refresh the exact slot without changing which
++// matching variant is inspected first. An eviction touches only its neighbors.
++struct Entry<T> {
++    key: u64,
++    value: Option<T>,
++    older: usize,
++    newer: usize,
++    previous_variant: usize,
++    next_variant: usize,
++}
++
++pub(super) struct Slot(usize);
++
++pub(super) struct Entries<T, const LIMIT: usize> {
++    latest_variant: FastMap<u64, usize>,
++    slots: Vec<Entry<T>>,
++    oldest: usize,
++    newest: usize,
++    vacant: Vec<usize>,
++}
++
++impl<T, const LIMIT: usize> Default for Entries<T, LIMIT> {
++    fn default() -> Self {
++        assert!(LIMIT > 0);
++        Self {
++            latest_variant: FastMap::default(),
++            slots: Vec::new(),
++            oldest: NONE,
++            newest: NONE,
++            vacant: Vec::new(),
++        }
++    }
++}
++
++impl<T, const LIMIT: usize> Entries<T, LIMIT> {
++    fn unlink_use(&mut self, i: usize) {
++        let Entry { older, newer, .. } = self.slots[i];
++        if older == NONE {
++            self.oldest = newer;
++        } else {
++            self.slots[older].newer = newer;
++        }
++        if newer == NONE {
++            self.newest = older;
++        } else {
++            self.slots[newer].older = older;
++        }
++    }
++
++    fn mark_newest(&mut self, i: usize) {
++        if self.newest == NONE {
++            self.oldest = i;
++        } else {
++            self.slots[self.newest].newer = i;
++        }
++        self.slots[i].older = self.newest;
++        self.slots[i].newer = NONE;
++        self.newest = i;
++    }
++
++    #[inline]
++    pub(super) fn take(&mut self, key: u64, mut matches: impl FnMut(&T) -> bool) -> Option<(T, Slot)> {
++        let mut i = *self.latest_variant.get(&key)?;
++        while i != NONE {
++            let item = &mut self.slots[i];
++            if item.value.as_ref().is_some_and(&mut matches) {
++                let value = item.value.take().unwrap();
++                self.unlink_use(i);
++                // Failed draws may never return a memo. Reuse these holes
++                // before allocating a new slot or evicting any live value.
++                self.vacant.push(i);
++                return Some((value, Slot(i)));
++            }
++            i = item.previous_variant;
++        }
++        None
++    }
++
++    #[inline]
++    pub(super) fn put_back(&mut self, Slot(i): Slot, key: u64, value: T) -> bool {
++        if self.vacant.last() == Some(&i) && self.slots[i].key == key {
++            self.vacant.pop();
++            self.slots[i].value = Some(value);
++            self.mark_newest(i);
++            false
++        } else {
++            self.insert(key, value)
++        }
++    }
++
++    fn forget_variant(&mut self, i: usize) {
++        let Entry { key, previous_variant, next_variant, .. } = self.slots[i];
++        if next_variant != NONE {
++            self.slots[next_variant].previous_variant = previous_variant;
++        } else if previous_variant != NONE {
++            self.latest_variant.insert(key, previous_variant);
++        } else {
++            self.latest_variant.remove(&key);
++        }
++        if previous_variant != NONE {
++            self.slots[previous_variant].next_variant = next_variant;
++        }
++    }
++
++    pub(super) fn insert(&mut self, key: u64, value: T) -> bool {
++        let (i, evicted) = if let Some(i) = self.vacant.pop() {
++            self.forget_variant(i);
++            (i, false)
++        } else if self.slots.len() < LIMIT {
++            (self.slots.len(), false)
++        } else {
++            let i = self.oldest;
++            self.unlink_use(i);
++            self.forget_variant(i);
++            (i, true)
++        };
++        let previous_variant = self.latest_variant.insert(key, i).unwrap_or(NONE);
++        if previous_variant != NONE {
++            self.slots[previous_variant].next_variant = i;
++        }
++        let item = Entry {
++            key,
++            value: Some(value),
++            older: NONE,
++            newer: NONE,
++            previous_variant,
++            next_variant: NONE,
++        };
++        if i == self.slots.len() {
++            self.slots.push(item);
++        } else {
++            self.slots[i] = item;
++        }
++        self.mark_newest(i);
++        evicted
++    }
++
++    pub(super) fn clear(&mut self) {
++        self.latest_variant.clear();
++        self.slots.clear();
++        self.vacant.clear();
++        self.oldest = NONE;
++        self.newest = NONE;
++    }
++}
+--- a/graphics/d3d8-wgpu/src/d3d9/draw.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw.rs
+@@ -27,6 +27,7 @@
+
+ mod ffvs;
+ mod geometry;
++mod lru;
+ mod memo;
+ mod memo_trace;
+ pub(crate) use geometry::vertex_element_bytes;
+--- a/graphics/d3d8-wgpu/src/d3d9/draw/memo.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw/memo.rs
+@@ -31,22 +31,13 @@
+     }
+ }
+
+-// A hit checks its memo out of its slot and returns it there, so the hot path never
+-// rehashes or shifts entries. Slots left empty by a draw that failed are skipped.
+ #[derive(Default)]
+ pub(super) struct Cache {
+-    entries: FastMap<u64, SmallVec<[(u64, Option<Box<DrawMemo>>); 1]>>,
+-    len: usize,
+-    clock: u64,
+-}
+-
+-pub(super) struct Slot {
+-    fingerprint: u64,
+-    index: usize,
++    entries: lru::Entries<Box<DrawMemo>, DRAW_MEMOS>,
+ }
+
+ impl Cache {
+-    pub(super) fn take(&mut self, key: &Key<'_>) -> Option<(Box<DrawMemo>, Slot)> {
++    pub(super) fn take(&mut self, key: &Key<'_>) -> Option<(Box<DrawMemo>, lru::Slot)> {
+         if stats::enabled() {
+             self.take_inner::<true>(key)
+         } else {
+@@ -54,28 +45,24 @@
+         }
+     }
+
+-    fn take_inner<const COUNT: bool>(&mut self, key: &Key<'_>) -> Option<(Box<DrawMemo>, Slot)> {
++    fn take_inner<const COUNT: bool>(&mut self, key: &Key<'_>) -> Option<(Box<DrawMemo>, lru::Slot)> {
+         let mut examined = 0;
+         let mut texture_rejects = 0;
+-        let mut found = None;
+-        if let Some(entries) = self.entries.get_mut(&key.fingerprint) {
+-            for (index, (_, value)) in entries.iter_mut().enumerate().rev() {
+-                let Some(memo) = value.as_ref() else { continue };
+-                if COUNT {
+-                    examined += 1;
+-                }
+-                if !key.matches(memo) {
+-                    continue;
+-                }
+-                if memo.textures == *key.textures {
+-                    found = value.take().map(|memo| (index, memo));
+-                    break;
+-                }
+-                if COUNT {
+-                    texture_rejects += 1;
+-                }
++        let found = self.entries.take(key.fingerprint, |memo| {
++            if COUNT {
++                examined += 1;
+             }
+-        }
++            if !key.matches(memo) {
++                return false;
++            }
++            if memo.textures == *key.textures {
++                return true;
++            }
++            if COUNT {
++                texture_rejects += 1;
++            }
++            false
++        });
+         if COUNT {
+             stats::record(|s| {
+                 s.memo_lookups += 1;
+@@ -86,67 +73,18 @@
+                 s.memo_texture_rejects += texture_rejects;
+             });
+         }
+-        let (index, memo) = found?;
+-        self.len -= 1;
+-        Some((
+-            memo,
+-            Slot {
+-                fingerprint: key.fingerprint,
+-                index,
+-            },
+-        ))
++        found
+     }
+
+-    pub(super) fn put_back(&mut self, slot: Slot, memo: Box<DrawMemo>) -> bool {
+-        let entry = self
+-            .entries
+-            .get_mut(&slot.fingerprint)
+-            .and_then(|entries| entries.get_mut(slot.index))
+-            .filter(|entry| entry.1.is_none());
+-        let Some(entry) = entry else {
+-            return self.insert(memo);
+-        };
+-        self.clock += 1;
+-        *entry = (self.clock, Some(memo));
+-        self.len += 1;
+-        false
++    pub(super) fn put_back(&mut self, slot: lru::Slot, memo: Box<DrawMemo>) -> bool {
++        self.entries.put_back(slot, memo.fingerprint, memo)
+     }
+
+     pub(super) fn insert(&mut self, memo: Box<DrawMemo>) -> bool {
+-        let evicted = self.len == DRAW_MEMOS;
+-        if evicted {
+-            let (fingerprint, index) = self
+-                .entries
+-                .iter()
+-                .flat_map(|(&fingerprint, entries)| {
+-                    entries
+-                        .iter()
+-                        .enumerate()
+-                        .filter(|(_, (_, memo))| memo.is_some())
+-                        .map(move |(index, (used, _))| (fingerprint, index, *used))
+-                })
+-                .min_by_key(|&(_, _, used)| used)
+-                .map(|(fingerprint, index, _)| (fingerprint, index))
+-                .unwrap();
+-            let entries = self.entries.get_mut(&fingerprint).unwrap();
+-            entries.remove(index);
+-            if entries.is_empty() {
+-                self.entries.remove(&fingerprint);
+-            }
+-            self.len -= 1;
+-        }
+-        self.clock += 1;
+-        self.entries
+-            .entry(memo.fingerprint)
+-            .or_default()
+-            .push((self.clock, Some(memo)));
+-        self.len += 1;
+-        evicted
++        self.entries.insert(memo.fingerprint, memo)
+     }
+
+     pub(super) fn clear(&mut self) {
+         self.entries.clear();
+-        self.len = 0;
+-        self.clock = 0;
+     }
+ }

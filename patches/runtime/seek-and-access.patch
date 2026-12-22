@@ -1,0 +1,45 @@
+--- a/runtime/kernel32.cpp
++++ b/runtime/kernel32.cpp
+@@ -870,16 +870,22 @@
+     }
+     int64_t off = dist;
+     if (phigh)
+-        off |= ((int64_t)(int32_t)rd32(phigh)) << 32;
++        off = (int64_t)((uint64_t(rd32(phigh)) << 32) | (uint32_t)dist);
++    if (method > 2) {
++        set_last_error(87);
++        set_eax(c, INVALID_HANDLE_VALUE_);
++        return;
++    }
+     int whence = method == 1 ? OS_SEEK_CUR : method == 2 ? OS_SEEK_END : OS_SEEK_SET;
+     int64_t pos = os_fd_seek(o->fd, off, whence);
+     if (pos < 0) {
+-        set_last_error(ERROR_ACCESS_DENIED_);
++        set_last_error(errno == EINVAL && off < 0 ? 131 : ERROR_ACCESS_DENIED_);
+         set_eax(c, INVALID_HANDLE_VALUE_);
+         return;
+     }
+     if (phigh)
+         wr32(phigh, (uint32_t)((uint64_t)pos >> 32));
++    set_last_error(ERROR_SUCCESS_);
+     set_eax(c, (uint32_t)pos);
+ }
+ 
+@@ -5091,7 +5097,7 @@
+     if (recomp_env("TRACE_FILES"))
+         LOGW("file: open \"%s\" -> \"%s\"", name.c_str(), win32_host_path(name).c_str());
+     uint32_t access = arg(c, 1), disp = arg(c, 4);
+-    bool want_write = (access & 0x40000000u) != 0; // GENERIC_WRITE
++    bool want_write = (access & 0x50000000u) != 0; // GENERIC_ALL or GENERIC_WRITE
+     bool create = (disp == 1 || disp == 2 || disp == 4 || disp == 5);
+     // A create or a truncation is a write from the start. Writing to an
+     // existing file is not, yet: a game opens its archives read/write and
+@@ -5107,7 +5113,7 @@
+         set_eax(c, INVALID_HANDLE_VALUE_);
+         return;
+     }
+-    int flags = want_write ? (access & 0x80000000u ? OS_O_RDWR : OS_O_WRONLY) : OS_O_RDONLY;
++    int flags = want_write ? (access & 0x90000000u ? OS_O_RDWR : OS_O_WRONLY) : OS_O_RDONLY;
+     int wanted = flags;
+     if (deferred)
+         flags = OS_O_RDONLY;

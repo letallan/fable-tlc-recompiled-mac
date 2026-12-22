@@ -1,0 +1,303 @@
+--- /dev/null
++++ b/dx/middle_button.h
+@@ -0,0 +1,70 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <mutex>
++
++// A button alternates between down and up, so each transition only needs its
++// time. A cursor belongs to one acquired mouse; keyboard reads never advance it.
++class MiddleButtonHistory {
++    struct Edge { uint32_t time; bool down; };
++    static constexpr unsigned capacity = 4096; // maximum DIPROP_BUFFERSIZE
++    std::array<Edge, capacity> edges{};
++    std::mutex mutex;
++    uint64_t latest = 0, focus_boundary = 0;
++    uint32_t focus_time = 0;
++    bool down = false, active = false;
++
++public:
++    void set(bool pressed, uint32_t time) {
++        std::lock_guard lock(mutex);
++        active = true;
++        if (pressed != down) {
++            down = pressed;
++            edges[++latest % capacity] = {time, down};
++        }
++    }
++
++    void release_all(uint32_t time) {
++        std::lock_guard lock(mutex);
++        focus_boundary = ++latest;
++        focus_time = time;
++        down = false;
++    }
++
++    void acquire(uint64_t &cursor, uint8_t &level) {
++        std::lock_guard lock(mutex);
++        cursor = latest;
++        if (active)
++            level = down ? 0x80 : 0;
++    }
++
++    template<class Emit>
++    bool poll(uint64_t &cursor, uint8_t &level, uint32_t limit, bool &overflow, Emit emit) {
++        std::lock_guard lock(mutex);
++        if (!active)
++            return false; // snapshot-only hosts keep using the normal level comparison
++        if (cursor < focus_boundary) {
++            if (level && limit)
++                emit(false, focus_time);
++            cursor = focus_boundary;
++        }
++        const uint64_t unread = latest - cursor;
++        const uint64_t kept = std::min<uint64_t>(unread, std::min<uint32_t>(limit, capacity));
++        if (limit && kept < unread)
++            overflow = true;
++        for (uint64_t i = latest - kept; i < latest; ++i) {
++            const Edge &edge = edges[(i + 1) % capacity];
++            emit(edge.down, edge.time);
++        }
++        cursor = latest;
++        level = down ? 0x80 : 0;
++        return true;
++    }
++};
++
++inline MiddleButtonHistory &host_middle_button_history() {
++    static MiddleButtonHistory history;
++    return history;
++}
+--- a/host/input.cpp
++++ b/host/input.cpp
+@@ -10,6 +10,7 @@
+ // table and the state machine be tested with no application object in the process.
+ #include "input.h"
+ #include "../dx/host_api.h"
++#include "../dx/middle_button.h"
+ #include "../runtime/win32.h"
+
+ #include <math.h>
+@@ -498,6 +499,8 @@
+     if (button < 0 || button >= 8)
+         return;
+     g.buttons[button] = down ? 0x80 : 0x00;
++    if (button == 2)
++        host_middle_button_history().set(down, host_millis());
+     // GetAsyncKeyState's mouse codes, which are what a game polls when it is
+     // not reading the DirectInput device.
+     static const uint8_t vk[3] = {0x01, 0x02, 0x04};
+@@ -523,6 +526,7 @@
+ }
+
+ void host_input_release_all() {
++    host_middle_button_history().release_all(host_millis());
+     for (int i = 0; i < 8; ++i) {
+         if (i < 8)
+             g.buttons[i] = 0;
+@@ -554,6 +558,7 @@
+ }
+
+ void host_input_reset() {
++    host_middle_button_history().release_all(host_millis());
+     g = State();
+ }
+
+--- a/dx/com.h
++++ b/dx/com.h
+@@ -460,7 +460,14 @@
+     uint8_t last_buttons[8] = {0};
+     int32_t last_x = 0, last_y = 0, last_z = 0;
+     uint32_t sequence = 0;
+-    std::vector<uint32_t> events; // packed dwOfs/dwData pairs
++    struct BufferedEvent {
++        uint32_t packed;
++        uint32_t timestamp = 0;
++        bool timed = false;
++    };
++    std::vector<BufferedEvent> events;
++    uint64_t middle_cursor = 0;
++    bool middle_overflow = false;
+     // Joystick only. Ranges are per DIJOYSTATE axis slot (lX..lRz). An empty
+     // format means DIJOYSTATE or DIJOYSTATE2, by data_format_size.
+     JoyAxisRange joy_ranges[6];
+--- a/dx/dinput.cpp
++++ b/dx/dinput.cpp
+@@ -9,6 +9,7 @@
+ #include "com.h"
+ #include "dinput_joystick.h"
+ #include "dx.h"
++#include "middle_button.h"
+
+ #include <mutex>
+ #include <atomic>
+@@ -238,7 +239,7 @@
+             uint8_t now = g_host_in.keys[k] & 0x80u;
+             if (now != (d->last_keys[k] & 0x80u)) {
+                 if (d->buffer_size)
+-                    d->events.push_back(pack_event(k, now ? 0x80 : 0));
++                    d->events.push_back({pack_event(k, now ? 0x80 : 0)});
+                 d->last_keys[k] = now;
+             }
+         }
+@@ -256,11 +257,11 @@
+         fprintf(stderr, "[wheel dinput] poll took dz=%d buffer_size=%u\n", dz, d->buffer_size);
+
+     if (dx && d->buffer_size)
+-        d->events.push_back(pack_event(DIMOFS_X, dx));
++        d->events.push_back({pack_event(DIMOFS_X, dx)});
+     if (dy && d->buffer_size)
+-        d->events.push_back(pack_event(DIMOFS_Y, dy));
++        d->events.push_back({pack_event(DIMOFS_Y, dy)});
+     if (dz && d->buffer_size)
+-        d->events.push_back(pack_event(DIMOFS_Z, dz));
++        d->events.push_back({pack_event(DIMOFS_Z, dz)});
+     // The immediate state reports motion since the last GetDeviceState, so it
+     // accumulates here and is cleared there. Overwriting would report only the
+     // last poll's motion and lose everything a GetDeviceData poll had already
+@@ -269,13 +270,23 @@
+     d->last_y += dy;
+     d->last_z += dz;
+     for (uint32_t b = 0; b < 8; ++b) {
++        if (b == 2 && host_middle_button_history().poll(
++                          d->middle_cursor, d->last_buttons[b], d->buffer_size, d->middle_overflow,
++                          [&](bool down, uint32_t time) {
++                              if (recomp_env("TRACE_POINTER"))
++                                  fprintf(stderr, "[dinput-button] device %u button %u %s coop %x\n",
++                                          d->id, b, down ? "down" : "up", d->di_coop);
++                              d->events.push_back({pack_event(DIMOFS_BUTTON0 + b, down ? 0x80 : 0),
++                                                   time, true});
++                          }))
++            continue;
+         uint8_t now = g_host_in.buttons[b] & 0x80u;
+         if (now != (d->last_buttons[b] & 0x80u)) {
+             if (recomp_env("TRACE_POINTER"))
+                 fprintf(stderr, "[dinput-button] device %u button %u %s coop %x\n", d->id, b,
+                         now ? "down" : "up", d->di_coop);
+             if (d->buffer_size)
+-                d->events.push_back(pack_event(DIMOFS_BUTTON0 + b, now ? 0x80 : 0));
++                d->events.push_back({pack_event(DIMOFS_BUTTON0 + b, now ? 0x80 : 0)});
+             d->last_buttons[b] = now;
+         }
+     }
+@@ -284,7 +295,10 @@
+     // vector bounded when the guest never drains it.
+     if (d->buffer_size && d->events.size() > d->buffer_size) {
+         size_t drop = d->events.size() - d->buffer_size;
+-        d->events.erase(d->events.begin(), d->events.begin() + (ptrdiff_t)drop);
++        const auto first_kept = d->events.begin() + (ptrdiff_t)drop;
++        d->middle_overflow |= std::any_of(d->events.begin(), first_kept,
++                                          [](const auto &event) { return event.timed; });
++        d->events.erase(d->events.begin(), first_kept);
+         log_once("dinput.overflow", "dinput: the %u-event buffer overflowed; oldest events dropped",
+                  d->buffer_size);
+     }
+@@ -446,6 +460,9 @@
+             n = 4096;
+         d->buffer_size = n;
+         d->events.clear();
++        d->middle_overflow = false;
++        if (d->dev_type == DIDEVTYPE_MOUSE && d->acquired)
++            host_middle_button_history().acquire(d->middle_cursor, d->last_buttons[2]);
+         LOGV("dinput: buffer size %u on device type %u", n, d->dev_type);
+         com_ret(c, DI_OK);
+         return;
+@@ -484,6 +501,9 @@
+     d->events.clear();
+     memset(d->last_keys, 0, sizeof d->last_keys);
+     memset(d->last_buttons, 0, sizeof d->last_buttons);
++    d->middle_overflow = false;
++    if (d->dev_type == DIDEVTYPE_MOUSE)
++        host_middle_button_history().acquire(d->middle_cursor, d->last_buttons[2]);
+     if (is_joystick(d))
+         joy_acquired(d);
+     com_ret(c, DI_OK);
+@@ -617,7 +637,8 @@
+         }
+         uint32_t now = host_millis();
+         for (uint32_t i = 0; i < n; ++i) {
+-            uint32_t e = d->events[i];
++            const auto &event = d->events[i];
++            uint32_t e = event.packed;
+             uint32_t a = out + i * objsize;
+             if (objsize >= DIDEVICEOBJECTDATA_DX8_SIZE)
+                 wr32(a + DIDOD_OFF_uAppData, 0);
+@@ -629,7 +650,7 @@
+                                 ? (uint32_t)event_data_signed(e)
+                                 : event_data(e);
+             wr32(a + DIDOD_OFF_dwData, data);
+-            wr32(a + DIDOD_OFF_dwTimeStamp, now);
++            wr32(a + DIDOD_OFF_dwTimeStamp, event.timed ? event.timestamp : now);
+             wr32(a + DIDOD_OFF_dwSequence, ++d->sequence);
+             static const bool trace = recomp_env("TRACE_POINTER") != nullptr;
+             if (trace && ofs >= DIMS_OFF_rgbButtons)
+@@ -643,9 +664,12 @@
+         }
+     }
+     wr32(inout, n);
+-    if (!peek && n)
++    const bool overflow = d->middle_overflow;
++    if (!peek) {
+         d->events.erase(d->events.begin(), d->events.begin() + (ptrdiff_t)n);
+-    com_ret(c, DI_OK);
++        d->middle_overflow = false;
++    }
++    com_ret(c, overflow ? DI_BUFFEROVERFLOW : DI_OK);
+ }
+
+ void Device_SetDataFormat(X86 *c) {
+--- a/dx/tests/dx_tests.cpp
++++ b/dx/tests/dx_tests.cpp
+@@ -12,6 +12,7 @@
+ // That means the tests also check the stack discipline, which is where a
+ // wrong argc in a vtable shows up.
+ #include "../com.h"
++#include "../middle_button.h"
+ #include "../dx.h"
+ #include "../host_api.h"
+ #include "../../runtime/display_seam.h"
+@@ -6052,6 +6053,41 @@
+     CHECK_EQ((int32_t)rd32(st + 0), 0); // and reading cleared it
+     CHECK_EQ(rd8(st + 12), 0x80u);      // the button is a level, still down
+
++    // The preceding immediate-state check also queued the X delta.
++    wr32(count, 8);
++    CHECK_EQ(call_method(ms, DID_GetDeviceData, {16, buf, count, 0}), DI_OK);
++    CHECK_EQ(rd32(count), 1u);
++    CHECK_EQ(rd32(buf), 0u);
++    CHECK_EQ(rd32(buf + 4), 9u);
++
++    // Two physical transitions between reads survive a keyboard poll. Their
++    // occurrence times and order remain visible even if the guest peeks first.
++    host_middle_button_history().set(true, 400);
++    host_middle_button_history().set(false, 411);
++    wr32(count, 8);
++    CHECK_EQ(call_method(kb, DID_GetDeviceData, {16, buf, count, 0}), DI_OK);
++    CHECK_EQ(call_method(ms, DID_GetDeviceState, {16, st}), DI_OK);
++    CHECK_EQ(rd8(st + 14), 0u);
++    for (uint32_t flag : {1u, 0u}) {
++        wr32(count, 8);
++        CHECK_EQ(call_method(ms, DID_GetDeviceData, {16, buf, count, flag}), DI_OK);
++        CHECK_EQ(rd32(count), 2u);
++        CHECK_EQ(rd32(buf), 14u);
++        CHECK_EQ(rd32(buf + 4), 0x80u);
++        CHECK_EQ(rd32(buf + 8), 400u);
++        CHECK_EQ(rd32(buf + 16), 14u);
++        CHECK_EQ(rd32(buf + 20), 0u);
++        CHECK_EQ(rd32(buf + 24), 411u);
++    }
++
++    CHECK_EQ(call_method(ms, DID_Unacquire, {}), DI_OK);
++    g_input.mouse_buttons[0] = 0;
++    host_middle_button_history().set(true, 500);
++    host_middle_button_history().set(false, 510);
++    CHECK_EQ(call_method(ms, DID_Acquire, {}), DI_OK);
++    wr32(count, 8);
++    CHECK_EQ(call_method(ms, DID_GetDeviceData, {16, buf, count, 0}), DI_OK);
++    CHECK_EQ(rd32(count), 0u);
+     g_input.mouse_buttons[0] = 0;
+     dinput_reset();
+ }

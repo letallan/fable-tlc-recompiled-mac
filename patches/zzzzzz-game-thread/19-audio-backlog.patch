@@ -1,0 +1,87 @@
+--- a/host/audio/sink.h
++++ b/host/audio/sink.h
+@@ -6,6 +6,16 @@
+
+ #include <functional>
+ #include <memory>
++
++// The SDL backlog is optional. Only a live callback may render fewer
++// frames than offered, and never fewer than the device needs this pull.
++namespace fable_audio {
++struct PullBudget {
++    uint32_t required;
++    uint32_t frames;
++};
++inline thread_local PullBudget *budget = nullptr;
++} // namespace fable_audio
+
+ struct AudioSink {
+     virtual ~AudioSink() = default;
+--- a/host/audio/mixer.cpp
++++ b/host/audio/mixer.cpp
+@@ -378,6 +378,26 @@
+     {
+         std::lock_guard<std::mutex> render(g_render_mutex);
+         fable_audio::mark(2);
++        // A short guest stall can exhaust Fable's 101.6 ms ring while SDL
++        // still has a period of audio queued. Postpone optional work until
++        // the next callback so the speaker can still receive fresh audio.
++        if (auto *pull = fable_audio::budget; pull && pull->required < frames) {
++            for (const auto &entry : g_players) {
++                const auto &p = entry.second;
++                if (!p.playing || p.segments.empty())
++                    continue;
++                const auto &s = *p.segments.front();
++                if (s.fable_end < 0)
++                    continue;
++                // Keep the 2 ms fade and four resampler taps intact.
++                const double ready = (s.fable_end - p.played - 92) * g_render_rate / s.rate;
++                if (ready < frames)
++                    frames = std::max(pull->required, uint32_t(std::max(0.0, ready)));
++            }
++            pull->frames = frames;
++            if (!frames)
++                return;
++        }
+         for (auto &[id, bus] : g_reverbs) {
+             if (bus.rate != g_render_rate)
+                 bus.configure(bus.decay, bus.pre, bus.damping, g_render_rate);
+--- a/host/audio/sdl_sink.cpp
++++ b/host/audio/sdl_sink.cpp
+@@ -109,6 +109,8 @@
+     // periods after the previous one is a gap the device filled with silence
+     // (or stale data) before we could render.
+     void report() {
++        printf("[host] audio backlog: %llu partial pulls, %llu optional frames deferred\n",
++               (unsigned long long)deferrals_, (unsigned long long)withheld_);
+         printf("[host] audio sink: %llu pulls, %llu late (>1.5 periods), %llu starved, max gap "
+                "%.1f ms, max render %.1f ms, period %.1f ms, ahead %u frames\n",
+                (unsigned long long)pulls_, (unsigned long long)late_, (unsigned long long)starved_,
+@@ -157,7 +159,19 @@
+         self->left_.assign(frames, 0.0f);
+         self->right_.assign(frames, 0.0f);
+         if (self->probe_) fable_audio::mark(1);
++        // Leave a small reserve even if the device has all the samples
++        // needed right now. Never ask for more than the original backlog.
++        const uint32_t minimum = needed + std::min(frames - needed, 128u);
++        fable_audio::PullBudget pull{minimum, frames};
++        auto *previous = fable_audio::budget;
++        fable_audio::budget = &pull;
+         self->render_(self->left_.data(), self->right_.data(), frames);
++        fable_audio::budget = previous;
++        if (pull.frames < frames) {
++            ++self->deferrals_;
++            self->withheld_ += frames - pull.frames;
++            frames = pull.frames;
++        }
+         self->interleaved_.resize(size_t(frames) * 2);
+         for (uint32_t i = 0; i < frames; ++i) {
+             self->interleaved_[i * 2] = self->left_[i];
+@@ -170,6 +184,7 @@
+     SDL_AudioStream *stream_ = nullptr;
+     double period_ms_ = 0, last_pull_ms_ = 0, max_gap_ms_ = 0, max_render_ms_ = 0;
+     uint64_t pulls_ = 0, late_ = 0, starved_ = 0;
++    uint64_t deferrals_ = 0, withheld_ = 0;
+     uint32_t ahead_frames_ = 2048;
+     std::function<void(float *, float *, uint32_t)> render_;
+     std::vector<float> left_, right_, interleaved_;

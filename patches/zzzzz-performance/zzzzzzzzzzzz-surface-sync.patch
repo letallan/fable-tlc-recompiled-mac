@@ -1,0 +1,253 @@
+--- /dev/null
++++ b/graphics/gpu/src/surface_sync.rs
+@@ -0,0 +1,34 @@
++//! Serialize changes to the CAMetalLayer with the shared device's submissions.
++//! The D3D9 encoder and presenter submit from different threads. During
++//! Surface::configure wgpu 30 waits for the queue to become idle. Work arriving
++//! after that wait starts can turn a successful wait into GpuWaitTimeout.
++//!
++//! Use a shared guard for submissions so normal submissions are still concurrent.
++//! Resolve queues and finish command encoders BEFORE taking the guard. In
++//! particular, D3d9Gpu::queue may itself wait for a submitter thread.
++
++use crate::wgpu;
++use std::sync::RwLock;
++
++static SURFACE_ACCESS: RwLock<()> = RwLock::new(());
++
++pub fn submit(
++    queue: &wgpu::Queue,
++    commands: impl IntoIterator<Item = wgpu::CommandBuffer>,
++) -> wgpu::SubmissionIndex {
++    let _shared = SURFACE_ACCESS.read().unwrap();
++    queue.submit(commands)
++}
++
++pub fn configure(
++    surface: &wgpu::Surface<'_>,
++    device: &wgpu::Device,
++    config: &wgpu::SurfaceConfiguration,
++) {
++    let exclusive = SURFACE_ACCESS.write().unwrap();
++    surface.configure(device, config);
++    drop(exclusive);
++    if std::env::var_os("FABLE_TRACE_SURFACE").is_some() {
++        eprintln!("[surface-sync] configured {}x{}", config.width, config.height);
++    }
++}
+--- a/graphics/gpu/src/lib.rs
++++ b/graphics/gpu/src/lib.rs
+@@ -31,6 +31,7 @@
+ }
+
+ pub use wgpu;
++pub mod surface_sync;
+
+ /// Shared physical device and queue. A replacement is a new context with a new generation.
+ pub struct SharedContext {
+--- a/graphics/compositor/src/surface.rs
++++ b/graphics/compositor/src/surface.rs
+@@ -58,7 +58,7 @@
+         }
+         let suspended = width == 0 || height == 0;
+         if !suspended {
+-            surface.configure(&context.device, &config);
++            recomp_gpu::surface_sync::configure(&surface, &context.device, &config);
+         }
+         Ok(Self {
+             context,
+@@ -101,7 +101,7 @@
+         if !self.suspended {
+             self.config.width = width;
+             self.config.height = height;
+-            self.surface.configure(&self.context.device, &self.config);
++            recomp_gpu::surface_sync::configure(&self.surface, &self.context.device, &self.config);
+         }
+         Ok(())
+     }
+@@ -138,7 +138,7 @@
+                 Ok(None)
+             }
+             wgpu::CurrentSurfaceTexture::Outdated => {
+-                self.surface.configure(&self.context.device, &self.config);
++                recomp_gpu::surface_sync::configure(&self.surface, &self.context.device, &self.config);
+                 Ok(None)
+             }
+             wgpu::CurrentSurfaceTexture::Lost => Err("surface: lost".into()),
+--- a/graphics/d3d8-wgpu/src/backend/mod.rs
++++ b/graphics/d3d8-wgpu/src/backend/mod.rs
+@@ -218,12 +218,12 @@
+     /// Submit behind all queued D3D9 work, waiting for it without blocking D3D9 recording.
+     pub fn submit_after_d3d9(&self, command: wgpu::CommandBuffer) {
+         let Some(work) = self.d3d9_pending.get() else {
+-            self.queue.submit([command]);
++            recomp_gpu::surface_sync::submit(&self.queue, [command]);
+             return;
+         };
+         let (done, wait) = std::sync::mpsc::channel();
+         work.lock().unwrap().submit_then(Box::new(move |queue| {
+-            queue.submit([command]);
++            recomp_gpu::surface_sync::submit(queue, [command]);
+             let _ = done.send(());
+         }));
+         let _ = wait.recv();
+@@ -657,7 +657,7 @@
+                     multiview_mask: None,
+                 });
+             }
+-            self.queue.submit(std::iter::once(encoder.finish()));
++            recomp_gpu::surface_sync::submit(&self.queue, std::iter::once(encoder.finish()));
+             Ok(())
+         })
+     }
+@@ -851,7 +851,7 @@
+                 pass.set_stencil_reference(stencil);
+                 pass.draw(0..3, 0..1);
+             }
+-            self.queue.submit([encoder.finish()]);
++            recomp_gpu::surface_sync::submit(&self.queue, [encoder.finish()]);
+             Ok(())
+         })
+     }
+@@ -940,7 +940,7 @@
+                 depth_or_array_layers: 1,
+             },
+         );
+-        self.queue.submit(std::iter::once(encoder.finish()));
++        recomp_gpu::surface_sync::submit(&self.queue, std::iter::once(encoder.finish()));
+
+         let slice = buffer.slice(..);
+         let (tx, rx) = std::sync::mpsc::channel();
+@@ -1071,7 +1071,7 @@
+                     )
+                 })?;
+                 self.scope_validation("present::configure", || {
+-                    surface.configure(&self.device, &config);
++                    recomp_gpu::surface_sync::configure(surface, &self.device, &config);
+                     Ok(())
+                 })?;
+             }
+@@ -1166,7 +1166,7 @@
+                 pass.set_bind_group(0, &bind_group, &[]);
+                 pass.draw(0..3, 0..1);
+             }
+-            self.queue.submit(std::iter::once(encoder.finish()));
++            recomp_gpu::surface_sync::submit(&self.queue, std::iter::once(encoder.finish()));
+             Ok(())
+         })?;
+
+--- a/graphics/d3d8-wgpu/src/backend/postprocess.rs
++++ b/graphics/d3d8-wgpu/src/backend/postprocess.rs
+@@ -190,7 +190,7 @@
+                     depth_or_array_layers: 1,
+                 },
+             );
+-            self.queue.submit(std::iter::once(encoder.finish()));
++            recomp_gpu::surface_sync::submit(&self.queue, std::iter::once(encoder.finish()));
+             Ok(())
+         })
+     }
+--- a/graphics/d3d8-wgpu/src/backend/native_present.rs
++++ b/graphics/d3d8-wgpu/src/backend/native_present.rs
+@@ -197,7 +197,7 @@
+             },
+         );
+     }
+-    queue.submit([encoder.finish()]);
++    recomp_gpu::surface_sync::submit(queue, [encoder.finish()]);
+     queue.on_submitted_work_done(move || {
+         readiness.state.store(1, Ordering::Release);
+     });
+--- a/graphics/d3d8-wgpu/src/d3d8/render_targets.rs
++++ b/graphics/d3d8-wgpu/src/d3d8/render_targets.rs
+@@ -242,7 +242,7 @@
+                 depth_or_array_layers: 1,
+             },
+         );
+-        self.gpu.queue.submit([encoder.finish()]);
++        recomp_gpu::surface_sync::submit(&self.gpu.queue, [encoder.finish()]);
+     }
+
+     fn upload_target(
+--- a/graphics/d3d8-wgpu/src/d3d8/device.rs
++++ b/graphics/d3d8-wgpu/src/d3d8/device.rs
+@@ -2743,7 +2743,7 @@
+             }
+         }
+         staging.finish();
+-        self.gpu.queue.submit([encoder.finish()]);
++        recomp_gpu::surface_sync::submit(&self.gpu.queue, [encoder.finish()]);
+         staging.recall();
+         self.submits.set(self.submits.get() + 1);
+         batch.draws.clear();
+@@ -2997,10 +2997,10 @@
+                     ..Default::default()
+                 });
+             }
+-            self.gpu.queue.submit([initialize.finish()]);
++            recomp_gpu::surface_sync::submit(&self.gpu.queue, [initialize.finish()]);
+             ring.initialized_source = Some(b.texture.clone());
+         } else {
+-            self.gpu.queue.submit(std::iter::empty());
++            recomp_gpu::surface_sync::submit(&self.gpu.queue, std::iter::empty());
+         }
+         let readiness = begin_slot(std::sync::Arc::clone(&slot), Some(self.gpu.physical_loss()));
+         if self.gpu.physical_loss().is_lost() {
+--- a/graphics/d3d8-wgpu/src/d3d9/query.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/query.rs
+@@ -234,7 +234,7 @@
+             if physical.is_lost() {
+                 return;
+             }
+-            queue.submit(std::iter::empty());
++            recomp_gpu::surface_sync::submit(queue, std::iter::empty());
+             queue.on_submitted_work_done(move || {
+                 done.fetch_max(generation, Ordering::AcqRel);
+             });
+@@ -437,7 +437,7 @@
+             Occlusion::Pending(_) => {}
+         }
+         if flush {
+-            gpu.queue().submit(std::iter::empty());
++            recomp_gpu::surface_sync::submit(gpu.queue(), std::iter::empty());
+         }
+         if let Err(error) = gpu.device.poll(wgpu::PollType::Poll) {
+             return Err(RenderError::new("GetData", error.to_string()));
+--- a/graphics/d3d8-wgpu/src/d3d9/gpu.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/gpu.rs
+@@ -187,7 +187,7 @@
+                             let (encoder, mut staging) = recording.take().expect("D3D9 recording is owned");
+                             if !physical.is_lost() {
+                                 staging.finish();
+-                                queue.submit([encoder.finish()]);
++                                recomp_gpu::surface_sync::submit(&queue, [encoder.finish()]);
+                                 staging.recall();
+                             }
+                             let _ = returned.send(staging);
+@@ -474,7 +474,7 @@
+                     flush_pending.store(false, Ordering::Release);
+                     return;
+                 }
+-                queue.submit(std::iter::empty());
++                recomp_gpu::surface_sync::submit(queue, std::iter::empty());
+                 queue.on_submitted_work_done(move || {
+                     flush_pending.store(false, Ordering::Release);
+                 });
+@@ -577,7 +577,7 @@
+
+     pub fn flush(&self) -> Result<(), RenderError> {
+         self.validate("RestoreFlush", || {
+-            self.queue().submit(std::iter::empty());
++            recomp_gpu::surface_sync::submit(self.queue(), std::iter::empty());
+             self.device
+                 .poll(wgpu::PollType::Wait {
+                     submission_index: None,
+@@ -1004,7 +1004,7 @@
+                         depth_or_array_layers: 1,
+                     },
+                 );
+-                self.queue().submit(std::iter::once(encoder.finish()));
++                recomp_gpu::surface_sync::submit(self.queue(), std::iter::once(encoder.finish()));
+                 self.map_buffer(&buffer, buffer_bytes)?;
+                 {
+                     let mapped = buffer

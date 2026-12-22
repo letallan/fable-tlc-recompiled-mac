@@ -1,0 +1,261 @@
+--- a/graphics/d3d8-wgpu/src/shader/specialize.rs
++++ b/graphics/d3d8-wgpu/src/shader/specialize.rs
+@@ -2,6 +2,13 @@
+ use crate::RenderError;
+ use crate::shader::program::*;
+ use std::collections::BTreeSet;
++
++// Each mask names shader locations that receive an unnormalized integer attribute.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
++pub struct IntegerInputs {
++    pub unsigned_byte4: u16,
++    pub signed_short2: u16,
++}
+ 
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+ pub struct Variant {
+@@ -11,7 +18,7 @@
+     pub projected: u16,
+     pub depth: u16,
+     pub alpha: u16,
+-    pub raw_inputs: u16,
++    pub raw_inputs: IntegerInputs,
+ }
+ 
+ const PRELUDE: &str = r#"diagnostic(off, derivative_uniformity);
+@@ -717,8 +724,10 @@
+             s += "    @builtin(vertex_index) vid: u32,\n";
+         } else {
+             for i in &inputs {
+-                let ty = if self.variant.raw_inputs & (1 << i) != 0 {
++                let ty = if self.variant.raw_inputs.unsigned_byte4 & (1 << i) != 0 {
+                     "vec4<u32>"
++                } else if self.variant.raw_inputs.signed_short2 & (1 << i) != 0 {
++                    "vec2<i32>"
+                 } else {
+                     "vec4<f32>"
+                 };
+@@ -742,8 +751,10 @@
+         }
+         s += "    var vv: array<vec4<f32>, 16>;\n";
+         for i in &inputs {
+-            let value = if self.variant.raw_inputs & (1 << i) != 0 {
++            let value = if self.variant.raw_inputs.unsigned_byte4 & (1 << i) != 0 {
+                 format!("vec4<f32>(vin.v{i})")
++            } else if self.variant.raw_inputs.signed_short2 & (1 << i) != 0 {
++                format!("vec4<f32>(vec2<f32>(vin.v{i}), 0.0, 1.0)")
+             } else {
+                 format!("vin.v{i}")
+             };
+--- a/graphics/d3d8-wgpu/src/d3d9/draw.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw.rs
+@@ -14,6 +14,7 @@
+     PreparedPipeline as PipelineKey,
+ };
+ use crate::shader::identity::ProgramKey;
++use crate::shader::specialize::IntegerInputs;
+ use crate::shader::interface::{
+     self as shader_interface, SAMPLER_BINDING, TEXTURE_BINDING, VARYINGS as V2F,
+ };
+@@ -1942,7 +1943,7 @@
+ struct DrawMemo {
+     fingerprint: u64,
+     ff_key: Option<[u32; 5]>,
+-    raw_inputs: u16,
++    raw_inputs: IntegerInputs,
+     target: (wgpu::TextureFormat, u32),
+     depth: Option<(wgpu::TextureFormat, u32)>,
+     textures: BoundTextures,
+@@ -2427,7 +2428,7 @@
+     program: &wgsl::Program,
+     state: &D3d9State,
+     textures: &[BoundTexture],
+-    raw_inputs: u16,
++    raw_inputs: IntegerInputs,
+ ) -> Result<ProgramSettings, RenderError> {
+     let mut variant = wgsl::Variant::default();
+     variant.raw_inputs = raw_inputs;
+@@ -2483,7 +2484,7 @@
+         variant.volume = 0;
+         variant.projected = 0;
+     }
+-    variant.raw_inputs &= if program.pixel {
++    let vertex_mask = if program.pixel {
+         0
+     } else {
+         program
+@@ -2494,6 +2495,8 @@
+                 mask | 1u16.checked_shl(input.index).unwrap_or(0)
+             })
+     };
++    variant.raw_inputs.unsigned_byte4 &= vertex_mask;
++    variant.raw_inputs.signed_short2 &= vertex_mask;
+     let flat_shading = rs(state, 9) == 1;
+     Ok(ProgramSettings {
+         variant,
+@@ -2508,7 +2511,7 @@
+     program: &wgsl::Program,
+     state: &D3d9State,
+     textures: &[BoundTexture],
+-    raw_inputs: u16,
++    raw_inputs: IntegerInputs,
+ ) -> Result<(ShaderVariantKey, ProgramSettings), RenderError> {
+     let settings = translated_settings(program, state, textures, raw_inputs)?;
+     let variant = &settings.variant;
+@@ -2523,7 +2526,8 @@
+             u32::from(variant.projected),
+             u32::from(settings.opaque_slots),
+             u32::from(settings.flat_shading),
+-            u32::from(variant.raw_inputs),
++            u32::from(variant.raw_inputs.unsigned_byte4)
++                | (u32::from(variant.raw_inputs.signed_short2) << 16),
+         ]),
+     };
+     Ok((key, settings))
+@@ -2577,7 +2581,7 @@
+     snapshot: &DrawSnapshot,
+     target: (wgpu::TextureFormat, u32),
+     depth: Option<(wgpu::TextureFormat, u32)>,
+-    raw_inputs: u16,
++    raw_inputs: IntegerInputs,
+ ) -> Result<Box<DrawMemo>, RenderError> {
+     let (vertex_key, vertex_settings) = if let Some(v) = vs {
+         let (key, settings) = translated_snapshot(
+@@ -2631,7 +2635,7 @@
+             &p.program,
+             state,
+             &snapshot.textures,
+-            0,
++            IntegerInputs::default(),
+         )?;
+         (key, Some(settings))
+     } else {
+@@ -2995,9 +2999,9 @@
+         _ => None,
+     };
+     let mut raw_inputs = if native_plan.is_some() {
+-        raw_mask.ok_or_else(|| invalid("Draw", "raw byte vertex input location exceeds 15"))?
++        raw_mask.ok_or_else(|| invalid("Draw", "integer vertex input location exceeds 15"))?
+     } else {
+-        0
++        IntegerInputs::default()
+     };
+     let specialization_started = trace_compilation().then(Instant::now);
+     let ready = if hybrid {
+@@ -3046,7 +3050,7 @@
+         None => None,
+     };
+     if interpreted {
+-        raw_inputs = 0;
++        raw_inputs = IntegerInputs::default();
+     }
+     let (mut native_geometry, vertices, order, draw_indices, topology) =
+         if let Some(geometry) = direct {
+--- a/graphics/d3d8-wgpu/src/d3d9/draw/geometry.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw/geometry.rs
+@@ -345,10 +345,10 @@
+ ) -> Result<Option<Arc<NativeLayout>>, RenderError> {
+     let mut key = NativeLayoutKey::new();
+     for input in linked {
+-        let format = if allow_raw_inputs && input.element_type == D3DDECLTYPE_UBYTE4 {
+-            Some(wgpu::VertexFormat::Uint8x4)
+-        } else {
+-            native_vertex_format(input.element_type)
++        let format = match (allow_raw_inputs, input.element_type) {
++            (true, D3DDECLTYPE_UBYTE4) => Some(wgpu::VertexFormat::Uint8x4),
++            (true, D3DDECLTYPE_SHORT2) => Some(wgpu::VertexFormat::Sint16x2),
++            _ => native_vertex_format(input.element_type),
+         };
+         let Some(format) = format else {
+             return Ok(None);
+@@ -409,20 +409,24 @@
+     }))
+ }
+ 
+-pub(super) fn raw_input_mask(linked: &[LinkedInput]) -> Option<u16> {
+-    linked
+-        .iter()
+-        .filter(|input| input.element_type == D3DDECLTYPE_UBYTE4)
+-        .try_fold(0u16, |mask, input| {
+-            Some(mask | 1u16.checked_shl(input.location)?)
+-        })
++pub(super) fn raw_input_mask(linked: &[LinkedInput]) -> Option<IntegerInputs> {
++    let mut inputs = IntegerInputs::default();
++    for input in linked {
++        let mask = match input.element_type {
++            D3DDECLTYPE_UBYTE4 => &mut inputs.unsigned_byte4,
++            D3DDECLTYPE_SHORT2 => &mut inputs.signed_short2,
++            _ => continue,
++        };
++        *mask |= 1u16.checked_shl(input.location)?;
++    }
++    Some(inputs)
+ }
+ 
+ type NativeShape = SmallVec<[(u32, u32); 2]>;
+ 
+ pub(super) struct LinkPlan {
+     linked: Arc<[LinkedInput]>,
+-    raw_inputs: Option<u16>,
++    raw_inputs: Option<IntegerInputs>,
+     streams: SmallVec<[u32; 2]>,
+     native: Option<(NativeShape, Option<Arc<NativeLayout>>)>,
+ }
+@@ -433,7 +437,7 @@
+         key: LinkKey,
+         declaration: &[VertexElement],
+         program: &wgsl::Program,
+-    ) -> Result<(Arc<[LinkedInput]>, Option<u16>), RenderError> {
++    ) -> Result<(Arc<[LinkedInput]>, Option<IntegerInputs>), RenderError> {
+         if let Some(plan) = self.link_plans.get(&key) {
+             return Ok((Arc::clone(&plan.linked), plan.raw_inputs));
+         }
+--- a/graphics/d3d8-wgpu/src/d3d9/draw/memo.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw/memo.rs
+@@ -5,7 +5,7 @@
+     pub interpreted_topology: Option<wgpu::PrimitiveTopology>,
+     pub pipeline: Option<&'a wgpu::RenderPipeline>,
+     pub ff_key: Option<[u32; 5]>,
+-    pub raw_inputs: u16,
++    pub raw_inputs: IntegerInputs,
+     pub target: (wgpu::TextureFormat, u32),
+     pub depth: Option<(wgpu::TextureFormat, u32)>,
+     pub textures: &'a BoundTextures,
+--- a/graphics/d3d8-wgpu/src/d3d9/draw/uber.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw/uber.rs
+@@ -372,7 +372,7 @@
+ struct CachedRecipe {
+     key: PipelineRecipeKey,
+     recipe: Arc<PipelineRecipe>,
+-    raw_inputs: u16,
++    raw_inputs: IntegerInputs,
+ }
+ 
+ #[derive(Default)]
+@@ -395,7 +395,7 @@
+     vertex_buffers: VertexLayouts,
+     topology: wgpu::PrimitiveTopology,
+     strip_format: Option<wgpu::IndexFormat>,
+-    raw_inputs: u16,
++    raw_inputs: IntegerInputs,
+ ) -> Result<Option<(CompiledPipeline, Arc<PipelineRecipe>)>, RenderError> {
+     let misses = draw.specialization.misses;
+     let fast = draw
+@@ -472,7 +472,7 @@
+     vertex_buffers: VertexLayouts,
+     topology: wgpu::PrimitiveTopology,
+     strip_format: Option<wgpu::IndexFormat>,
+-    raw_inputs: u16,
++    raw_inputs: IntegerInputs,
+ ) -> Result<Arc<CachedRecipe>, RenderError> {
+     let descriptor = pipeline_descriptor(gpu, state, snapshot, topology, strip_format)?;
+     let vertex = translated_settings(&vs.program, state, &snapshot.textures, raw_inputs)?;
+@@ -584,7 +584,7 @@
+     vs: &super::super::shader::ShaderRecord,
+     ps: &super::super::shader::ShaderRecord,
+     specialized: Option<(CompiledPipeline, Arc<PipelineRecipe>)>,
+-    raw_inputs: u16,
++    raw_inputs: IntegerInputs,
+ ) -> Result<Box<DrawMemo>, RenderError> {
+     let interpreted = specialized.is_none();
+     let prepared = gpu

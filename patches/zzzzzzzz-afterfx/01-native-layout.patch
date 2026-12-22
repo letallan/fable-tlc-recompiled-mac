@@ -1,0 +1,318 @@
+--- a/graphics/d3d8-wgpu/src/d3d9/draw.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw.rs
+@@ -1986,6 +1986,7 @@
+     layout: BindingLayouts,
+     trace_interface: Option<trace::Interface>,
+     trace_pipeline: Option<(u64, u64)>,
++    native_layout: Option<Arc<NativeLayout>>,
+     pipeline: Option<(
+         (
+             VertexLayouts,
+@@ -3063,6 +3064,7 @@
+         layout,
+         trace_interface,
+         trace_pipeline: None,
++        native_layout: None,
+         pipeline: None,
+     }))
+ }
+@@ -3761,72 +3763,90 @@
+         parameters.interpreter_flags(opaque, unbound, uber::tint_enabled(gpu));
+     }
+     let has_attributes = !vertices.attributes.is_empty();
+-    let buffers = match native_geometry.as_ref() {
+-        Some(geometry) => Cow::Borrowed(&geometry.layout.layouts),
+-        None if has_attributes => Cow::Owned(smallvec![(
+-            vertices.stride,
+-            vertices
+-                .attributes
+-                .iter()
+-                .map(LayoutAttribute::new)
+-                .collect::<Result<_, _>>()?
+-        )]),
+-        None => Cow::Owned(SmallVec::new()),
+-    };
+-    let strip_index_format = native_geometry.as_ref().and_then(|g| g.strip_format);
+-    let pipeline = match &memo.pipeline {
+-        Some((shape, pipeline))
+-            if shape.0 == *buffers && shape.1 == topology && shape.2 == strip_index_format =>
++    // A previous draw using this memo already checked every attribute of
++    // this immutable layout. Keep a strong reference so address reuse and
++    // layout cache eviction cannot produce a false match.
++    let native_hit = match (&native_geometry, &memo.native_layout, &memo.pipeline) {
++        (Some(g), Some(layout), Some((shape, pipeline)))
++            if Arc::ptr_eq(&g.layout, layout)
++                && shape.1 == topology && shape.2 == g.strip_format =>
+         {
+-            pipeline.clone()
+-        }
+-        _ => {
+-            if covered {
+-                return Err(unsupported(
+-                    if interpreted {
+-                        "InterpreterDraw"
+-                    } else {
+-                        "HybridDraw"
++            Some(pipeline.clone())
++        }
++        _ => None,
++    };
++    let pipeline = if let Some(pipeline) = native_hit {
++        pipeline
++    } else {
++        let buffers = match native_geometry.as_ref() {
++            Some(geometry) => Cow::Borrowed(&geometry.layout.layouts),
++            None if has_attributes => Cow::Owned(smallvec![(
++                vertices.stride,
++                vertices
++                    .attributes
++                    .iter()
++                    .map(LayoutAttribute::new)
++                    .collect::<Result<_, _>>()?
++            )]),
++            None => Cow::Owned(SmallVec::new()),
++        };
++        let strip_index_format = native_geometry.as_ref().and_then(|g| g.strip_format);
++        let pipeline = match &memo.pipeline {
++            Some((shape, pipeline))
++                if shape.0 == *buffers && shape.1 == topology && shape.2 == strip_index_format =>
++            {
++                pipeline.clone()
++            }
++            _ => {
++                if covered {
++                    return Err(unsupported(
++                        if interpreted {
++                            "InterpreterDraw"
++                        } else {
++                            "HybridDraw"
++                        },
++                        "selected pipeline does not match vertex interface",
++                    ));
++                }
++                let descriptor =
++                    pipeline_descriptor(gpu, state, snapshot, topology, strip_index_format)?;
++                let buffers = buffers.into_owned();
++                let key = PipelineKey {
++                    entry_points: descriptor.entry_points,
++                    modules: memo.modules.clone(),
++                    layout: memo.layout.clone(),
++                    buffers: buffers.clone(),
++                    target: descriptor.target,
++                    primitive: descriptor.primitive,
++                    depth: descriptor.depth,
++                    multisample: descriptor.multisample,
++                };
++                let recipe = PipelineRecipe {
++                    shaders: memo.recipes.clone(),
++                    interface: InterfaceKey {
++                        material: true,
++                        bindings: Arc::clone(&memo.binding_entries),
++                        vertex_buffers: key.buffers.clone(),
+                     },
+-                    "selected pipeline does not match vertex interface",
+-                ));
+-            }
+-            let descriptor =
+-                pipeline_descriptor(gpu, state, snapshot, topology, strip_index_format)?;
+-            let buffers = buffers.into_owned();
+-            let key = PipelineKey {
+-                entry_points: descriptor.entry_points,
+-                modules: memo.modules.clone(),
+-                layout: memo.layout.clone(),
+-                buffers: buffers.clone(),
+-                target: descriptor.target,
+-                primitive: descriptor.primitive,
+-                depth: descriptor.depth,
+-                multisample: descriptor.multisample,
+-            };
+-            let recipe = PipelineRecipe {
+-                shaders: memo.recipes.clone(),
+-                interface: InterfaceKey {
+-                    material: true,
+-                    bindings: Arc::clone(&memo.binding_entries),
+-                    vertex_buffers: key.buffers.clone(),
+-                },
+-                descriptor: key.descriptor(),
+-            };
+-            if let Some(interface) = &memo.trace_interface {
+-                let family = trace::observe(draw, interface, &key);
+-                memo.trace_pipeline = Some((family, trace::recipe(draw, &key, &recipe).0));
+-            }
+-            let pipeline = draw.pipeline(gpu, key, recipe, Some(objects), |frame, index, id| {
+-                let reason = uber::miss_reason(gpu, state, snapshot, vs, ps);
+-                eprintln!(
+-                    "[d3d9-miss] frame={frame} draw={index} recipe={id:016x} vs={:016x} ps={:016x} reason={reason:?}",
+-                    vs.map_or(0, |s| self::fingerprint(&s.code)), ps.map_or(0, |s| self::fingerprint(&s.code))
+-                );
+-            })?;
+-            memo.pipeline = Some(((buffers, topology, strip_index_format), pipeline.clone()));
+-            pipeline
+-        }
++                    descriptor: key.descriptor(),
++                };
++                if let Some(interface) = &memo.trace_interface {
++                    let family = trace::observe(draw, interface, &key);
++                    memo.trace_pipeline = Some((family, trace::recipe(draw, &key, &recipe).0));
++                }
++                let pipeline = draw.pipeline(gpu, key, recipe, Some(objects), |frame, index, id| {
++                    let reason = uber::miss_reason(gpu, state, snapshot, vs, ps);
++                    eprintln!(
++                        "[d3d9-miss] frame={frame} draw={index} recipe={id:016x} vs={:016x} ps={:016x} reason={reason:?}",
++                        vs.map_or(0, |s| self::fingerprint(&s.code)), ps.map_or(0, |s| self::fingerprint(&s.code))
++                    );
++                })?;
++                memo.pipeline = Some(((buffers, topology, strip_index_format), pipeline.clone()));
++                pipeline
++            }
++        };
++        memo.native_layout = native_geometry.as_ref().map(|g| Arc::clone(&g.layout));
++        pipeline
+     };
+     if let Some((family, recipe)) = memo.trace_pipeline {
+         let mode = if interpreted {
+--- a/graphics/d3d8-wgpu/src/d3d9/draw/uber.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw/uber.rs
+@@ -771,6 +771,7 @@
+         programs,
+         trace_interface: None,
+         trace_pipeline,
++        native_layout: None,
+         pipeline: Some((shape, pipeline)),
+     }))
+ }
+--- a/graphics/d3d8-wgpu/src/d3d9/draw/geometry.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw/geometry.rs
+@@ -147,7 +147,9 @@
+ pub(super) type NativeLayoutKey = SmallVec<[(u32, u32, LayoutAttribute); 8]>;
+
+ pub(super) struct NativeLayout {
+-    pub(super) streams: SmallVec<[u32; 2]>,
++    // Per stream, record the exclusive end of the last byte accessed by
++    // any linked input. All attributes in a stream share a stride and base.
++    streams: SmallVec<[(u32, u32); 2]>,
+     pub(super) layouts: VertexLayouts,
+ }
+
+@@ -363,7 +365,8 @@
+             return Ok(None);
+         }
+         let stride = stream.stride;
+-        if u64::from(input.offset) % format.size().min(4) != 0
++        if element_size(input.element_type).map(u64::from) != Some(format.size())
++            || u64::from(input.offset) % format.size().min(4) != 0
+             || u64::from(input.offset) + format.size() > u64::from(stride)
+         {
+             return Ok(None);
+@@ -385,17 +388,19 @@
+         }
+         None => {
+             stats::record(|s| s.native_layout_misses += 1);
+-            let mut streams = SmallVec::new();
++            let mut streams = SmallVec::<[(u32, u32); 2]>::new();
+             let mut layouts = VertexLayouts::new();
+             for &(stream, stride, attribute) in &key {
+-                let slot = match streams.iter().position(|id| *id == stream) {
++                let slot = match streams.iter().position(|&(id, _)| id == stream) {
+                     Some(slot) => slot,
+                     None => {
+-                        streams.push(stream);
++                        streams.push((stream, 0));
+                         layouts.push((u64::from(stride), VertexAttributes::new()));
+                         streams.len() - 1
+                     }
+                 };
++                let end = attribute.offset + attribute.format.size() as u32;
++                streams[slot].1 = streams[slot].1.max(end);
+                 layouts[slot].1.push(attribute);
+             }
+             if streams.len() as u32 > gpu.limits().max_vertex_buffers {
+@@ -498,21 +503,47 @@
+     }
+ }
+
+-fn fetch_fits(command: &DrawCommand, input: &LinkedInput, max_index: u32) -> bool {
+-    let Some(data) = command
+-        .streams
+-        .iter()
+-        .find(|s| s.stream == u32::from(input.stream))
+-    else {
+-        return false;
+-    };
+-    let Some(size) = element_size(input.element_type) else {
++#[cfg(test)]
++mod fable_attribute_tests {
++    use super::*;
++    #[test]
++    fn stream_extent_matches_each_fetch() {
++        for offset in [0u32, 4, 24] {
++            for length in [0, 7, 8, 18, 19, 20, 32, 52, 4095, 8192] {
++                let buffer = |stream, stride, len| StreamData {
++                    stream, stride, offset, bytes: Arc::new(vec![0; len]),
++                };
++                let cmd = DrawCommand {
++                    primitive: 4, primitive_count: 1, start_vertex: 0, base_vertex: 0,
++                    indexed: true, index_format: 101, index_bytes: Arc::new(Vec::new()),
++                    min_vertex: 0, num_vertices: 3,
++                    streams: smallvec![buffer(2, 32, length), buffer(7, 8, length + 8)],
++                };
++                // Different stream order, and the final attribute is not the
++                // one with the largest end offset in stream 2.
++                let attributes = [(2, 12, 8), (7, 4, 4), (2, 0, 12)];
++                for vertex in [0, 1, 2, 3, 10, 127, 511, u32::MAX] {
++                    let reference = attributes.iter().all(|&(stream, at, size)| {
++                        cmd.streams.iter().find(|s| s.stream == stream).is_some_and(|s| {
++                            u64::from(vertex) * u64::from(s.stride) + u64::from(s.offset) +
++                                (at + size) as u64 <= s.bytes.len() as u64
++                        })
++                    });
++                    assert_eq!(reference, fetch_fits(&cmd, 7, 8, vertex) && fetch_fits(&cmd, 2, 20, vertex));
++                    assert!(!fetch_fits(&cmd, 1, 4, vertex));
++                }
++            }
++        }
++    }
++}
++
++fn fetch_fits(command: &DrawCommand, slot: u32, end: u32, max_index: u32) -> bool {
++    let Some(data) = command.streams.iter().find(|s| s.stream == slot) else {
+         return false;
+     };
+     u64::from(max_index) * u64::from(data.stride)
+         + u64::from(data.offset)
+-        + u64::from(input.offset)
+-        + u64::from(size)
++        + u64::from(end)
+         <= data.bytes.len() as u64
+ }
+
+@@ -546,9 +577,9 @@
+         ));
+     }
+     let max_index = max_index as u32;
+-    if !linked
++    if !layout.streams
+         .iter()
+-        .all(|input| fetch_fits(command, input, max_index))
++        .all(|&(slot, end)| fetch_fits(command, slot, end, max_index))
+     {
+         for input in linked {
+             VertexFetch::prepare(
+@@ -596,7 +627,7 @@
+ ) -> Result<Box<NativeGeometry>, RenderError> {
+     let index = draw.geometry_source(gpu, &command.index_bytes)?;
+     let mut vertices: SmallVec<[NativeStream; 2]> = SmallVec::new();
+-    for &stream_id in &plan.layout.streams {
++    for &(stream_id, _) in &plan.layout.streams {
+         let stream = stream_for(command, stream_id)?;
+         let stride = u64::from(stream.stride);
+         let offset = u64::from(stream.offset) + plan.first * stride;
+@@ -615,7 +646,7 @@
+             .iter()
+             .all(|vertex| matches!(vertex.data, GeometryData::Buffer(_)))
+     {
+-        for (vertex, &stream_id) in vertices.iter_mut().zip(&plan.layout.streams) {
++        for (vertex, &(stream_id, _)) in vertices.iter_mut().zip(&plan.layout.streams) {
+             let stream = stream_for(command, stream_id)?;
+             vertex.offset = u64::from(stream.offset);
+             vertex.size = stream.bytes.len() as u64 - vertex.offset;

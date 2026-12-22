@@ -1,0 +1,39 @@
+--- a/host/audio/mixer.cpp
++++ b/host/audio/mixer.cpp
+@@ -1008,15 +1008,7 @@
+             uint32_t fade = rate / 500; // 2 ms
+             if (fade > frames)
+                 fade = frames;
+-            // The play position within the live ring, which is the clock the
+-            // guest's own cursor is measured against.
+-            uint32_t head_at = stream_cursor_locked(*channel) % total / frame;
+-            bool on_the_head = head_at >= at && head_at < at + frames;
+-            uint32_t from_frame = on_the_head ? head_at - at : 0;
+-            if (!on_the_head)
+-                fade = 0;
+-            if (from_frame + fade > frames)
+-                fade = frames - from_frame;
++            uint32_t from_frame = 0;
+ 
+             // Does this run join the last one? A source that hands over runs
+             // that do not meet at their edges is a click in the data.
+@@ -1063,6 +1055,19 @@
+                 // these same floats. Data lock, then render lock, is the
+                 // order the render thread never takes the other way round.
+                 std::lock_guard<std::mutex> render(g_render_mutex);
++                // Only crossfade an overwrite at the actual next source sample.
++                // The device pulls in blocks and may have rendered ahead of wall time.
++                auto player = g_players.find(id);
++                bool touches_head = false;
++                if (player != g_players.end() && player->second.playing &&
++                    !player->second.segments.empty() && player->second.segments.front() == ring) {
++                    const uint32_t head = uint32_t(player->second.pos);
++                    if (head >= at && head < at + written) {
++                        touches_head = true;
++                        from_frame = head - at;
++                    }
++                }
++                fade = touches_head ? std::min(fade, written - from_frame) : 0;
+                 float *left = ring->l.data() + at;
+                 float *right = ring->r.data() + at;
+                 for (uint32_t i = 0; i < written; ++i) {

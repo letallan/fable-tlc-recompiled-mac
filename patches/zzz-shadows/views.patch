@@ -1,0 +1,137 @@
+--- a/dx/d3d9.cpp
++++ b/dx/d3d9.cpp
+@@ -1405,6 +1405,14 @@
+             fprintf(stderr, "[fable-shadow] ps=%016llx stage=%u tex=%u size=%ux%u fmt=%u levels=%u u=%u v=%u mag=%u min=%u mip=%u\n",
+                     (unsigned long long)ps->second, stage, id, d.width, d.height, d.format,
+                     d.levels, u, v, mag, min, mip);
++            const auto values = host.shader_constants_f(true, 0, 2);
++            if (d3d_bridge_ok(values.status) && values.values.size() == 8) {
++                uint32_t bits[8];
++                memcpy(bits, values.values.data(), sizeof bits);
++                fprintf(stderr, "[fable-shadow] ps=%016llx stage=%u c0=%08x,%08x,%08x,%08x c1=%08x,%08x,%08x,%08x\n",
++                        (unsigned long long)ps->second, stage, bits[0], bits[1], bits[2], bits[3],
++                        bits[4], bits[5], bits[6], bits[7]);
++            }
+         }
+     }
+ }
+--- a/graphics/d3d8-wgpu/src/shader/program.rs
++++ b/graphics/d3d8-wgpu/src/shader/program.rs
+@@ -77,6 +77,7 @@
+     pub max_const: u32,
+     pub relative: bool,
+     pub declaration_modifiers: u32,
++    pub(crate) fable_receiver: Option<(u32, &'static str)>,
+ }
+
+ impl Program {
+@@ -364,6 +365,29 @@
+     }
+ }
+
++// Scoped to the three ps_1_4 programs observed on PALSKIN models.
++// Other meshes can share those programs. Never assume a particular actor ID.
++fn fable_receiver(words: &[u32]) -> Option<(u32, &'static str)> {
++    use std::hash::{Hash, Hasher};
++    use std::sync::OnceLock;
++    static MODE: OnceLock<Option<&str>> = OnceLock::new();
++    let mode = (*MODE.get_or_init(|| match std::env::var("FABLE_SHADOW_MODE").as_deref() {
++        Ok("mask") => Some("mask"),
++        Ok("unshadowed") => Some("unshadowed"),
++        Ok("pcf") | Err(std::env::VarError::NotPresent) => Some("pcf"),
++        _ => None,
++    }))?;
++    let mut hash = crate::fast_map::FastHasher::default();
++    words.hash(&mut hash);
++    let stage = match hash.finish() {
++        0x530575b64f59bcdc => 1,
++        0x771ca752dd7b1c10 => 2,
++        0xee3c27e769cb4271 => 3,
++        _ => return None,
++    };
++    Some((stage, mode))
++}
++
+ impl Program {
+     pub fn decode(words: &[u32], pixel: bool) -> Result<Self, RenderError> {
+         let count = shader_word_count(words, pixel)?;
+@@ -373,6 +397,7 @@
+             pixel,
+             major: (version >> 8) & 0xff,
+             minor: version & 0xff,
++            fable_receiver: if version == 0xffff0104 { fable_receiver(words) } else { None },
+             ..Default::default()
+         };
+         let mut i = 1usize;
+--- a/graphics/d3d8-wgpu/src/shader/specialize.rs
++++ b/graphics/d3d8-wgpu/src/shader/specialize.rs
+@@ -508,7 +508,59 @@
+         }
+     }
+
++    // The guest encodes depth in two colour channels. Compare *each* tap
++    // using the original SUB / CMP / ADD / CMP sequence before filtering.
++    fn receiver(&self) -> Option<(u32, &'static str)> {
++        let (stage, mode) = self.p.fable_receiver?;
++        let v = self.variant;
++        let incompatible = v.unbound | v.cube | v.volume | v.projected | v.depth | v.alpha;
++        if incompatible & ((1 << stage) | (1 << 4)) != 0 { return None; }
++        Some((stage, mode))
++    }
++
++    fn fable_compare(&mut self, inst: &Inst, stage: u32, mode: &str) {
++        // Only the second CMP selects between zero (c1) and direct light (v1).
++        let direct = self.s(inst, 2);
++        let shade = self.s(inst, 1);
++        let test = self.s(inst, 0);
++        match mode {
++            "mask" => {
++                self.body += &format!("let fable_lit = select(1.0, 0.0, ({test}).x >= 0.0);\n");
++                self.write(&inst.dst, &direct);
++            }
++            "unshadowed" => self.write(&inst.dst, &direct),
++            "pcf" => {
++                // texld rN, tN_dw. A 2x2 footprint is centred on texel centres.
++                // Clamp all taps individually, matching the observed address mode.
++                self.body += &format!(
++                    "let dims = vec2<i32>(textureDimensions(tx{stage}, 0));\n\
++                     let pixel = d9_dw(t[{stage}].xyww).xy * vec2<f32>(dims) - vec2<f32>(0.5);\n\
++                     let origin = vec2<i32>(floor(pixel));\n\
++                     let weight = fract(pixel);\n"
++                );
++                for i in 0..4 {
++                    let (x, y) = (i % 2, i / 2);
++                    self.body += &format!(
++                        "let coord{i} = clamp(origin + vec2<i32>({x}, {y}), vec2<i32>(0), dims - vec2<i32>(1));\n\
++                         let delta{i} = r[4].xy - textureLoad(tx{stage}, coord{i}, 0).xy;\n\
++                         let bias{i} = select(pcb[0].y, pcb[0].x, delta{i}.x >= 0.0);\n\
++                         let lit{i} = select(1.0, 0.0, delta{i}.y + bias{i} >= 0.0);\n"
++                    );
++                }
++                self.body += "let coverage = mix(mix(lit0, lit1, weight.x), mix(lit2, lit3, weight.x), weight.y);\n";
++                self.write(&inst.dst, &format!("mix({shade}, {direct}, coverage)"));
++            }
++            _ => unreachable!(),
++        }
++    }
++
+     fn instruction(&mut self, inst: &Inst) {
++        if inst.op == OP_CMP && inst.src[2].ty == R_INPUT {
++            if let Some((stage, mode)) = self.receiver() {
++                self.fable_compare(inst, stage, mode);
++                return;
++            }
++        }
+         match inst.op {
+             OP_NOP => {}
+             OP_TEXCOORD => self.texcoord(inst),
+@@ -859,6 +911,9 @@
+         } else {
+             s += "    var col = clamp(r[0], vec4<f32>(0.0), vec4<f32>(1.0));\n";
+         }
++        if let Some((_, "mask")) = self.receiver() {
++            s += "    col = vec4<f32>(vec3<f32>(fable_lit), col.a);\n";
++        }
+         s += "    return col;\n}\n";
+         s
+     }

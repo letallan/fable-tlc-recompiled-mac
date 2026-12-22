@@ -1,0 +1,57 @@
+--- a/graphics/d3d8-wgpu/src/host_gpu.rs
++++ b/graphics/d3d8-wgpu/src/host_gpu.rs
+@@ -140,14 +140,14 @@
+     }
+ }
+ struct Poller {
+-    signal: std::sync::mpsc::Sender<()>,
++    signal: std::sync::mpsc::SyncSender<()>,
+     pending: Arc<std::sync::atomic::AtomicUsize>,
+     thread: Option<std::thread::JoinHandle<()>>,
+ }
+ thread_local! { static IS_POLLER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+ impl Poller {
+     fn new(context: Arc<SharedContext>) -> Self {
+-        let (signal, receiver) = std::sync::mpsc::channel();
++        let (signal, receiver) = std::sync::mpsc::sync_channel(1);
+         let pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+         let active = Arc::clone(&pending);
+         let thread = std::thread::spawn(move || {
+@@ -158,18 +158,16 @@
+                         break;
+                     }
+                 } else if matches!(
+-                    receiver.try_recv(),
+-                    Err(std::sync::mpsc::TryRecvError::Disconnected)
++                    receiver.recv_timeout(std::time::Duration::from_millis(1)),
++                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                 ) {
+                     break;
+                 }
+                 if active.load(std::sync::atomic::Ordering::Acquire) != 0 {
+-                    match context.device.poll(wgpu::PollType::Wait {
+-                        submission_index: None,
+-                        timeout: Some(std::time::Duration::from_millis(10)),
+-                    }) {
+-                        Ok(_) | Err(wgpu::PollError::Timeout) => (),
+-                        Err(error) => eprintln!("host GPU completion polling: {error}"),
++                    // The guest and presenter submit independently. Only drive callbacks
++                    // here. Their own completion records identify which work has finished.
++                    if let Err(error) = context.device.poll(wgpu::PollType::Poll) {
++                        eprintln!("host GPU completion polling: {error}");
+                     }
+                 }
+             }
+@@ -181,10 +179,10 @@
+         }
+     }
+     fn wake(&self) {
+-        let _ = self.signal.send(());
++        let _ = self.signal.try_send(());
+     }
+     fn stop(&mut self) {
+-        let (closed, _) = std::sync::mpsc::channel();
++        let (closed, _) = std::sync::mpsc::sync_channel(1);
+         drop(std::mem::replace(&mut self.signal, closed));
+         if let Some(thread) = self.thread.take() {
+             if !IS_POLLER.try_with(|v| v.get()).unwrap_or(false) {

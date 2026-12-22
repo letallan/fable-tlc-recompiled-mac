@@ -1,0 +1,95 @@
+--- a/graphics/d3d8-wgpu/src/d3d9.rs
++++ b/graphics/d3d8-wgpu/src/d3d9.rs
+@@ -476,6 +476,9 @@
+     state: state::D3d9State,
+     objects: shader::D3d9Objects,
+     registry: FastMap<u32, GpuRegistryEntry>,
++    // Texture levels returned as COM surfaces share the parent storage.
++    // Invalidate view/bind-group caches only when its final registration goes away.
++    texture_users: FastMap<wgpu::Texture, usize>,
+     registry_epoch: u64,
+     draw_views: Option<Box<DrawViews>>,
+     draw_textures: Option<Box<DrawTextures>>,
+@@ -1302,6 +1305,7 @@
+             state: state::D3d9State::default(),
+             objects: shader::D3d9Objects::default(),
+             registry: FastMap::default(),
++            texture_users: FastMap::default(),
+             registry_epoch: 0,
+             draw_views: None,
+             draw_textures: None,
+@@ -1830,7 +1834,7 @@
+     }
+     device.locks.insert(id, resource.lock_handles());
+     if let Some(entry) = gpu_entry_from_resource(resource) {
+-        device.registry.insert(id, entry);
++        register_gpu_entry(device, id, entry);
+         device.registry_epoch += 1;
+     }
+     status(StatusCode::Ok, "")
+@@ -1966,7 +1970,8 @@
+         Err(error) => return bridge_error(error),
+     };
+     device.locks.insert(id, vec![lock]);
+-    device.registry.insert(
++    register_gpu_entry(
++        device,
+         id,
+         GpuRegistryEntry::TextureAlias {
+             gpu,
+@@ -1999,21 +2004,31 @@
+     status(StatusCode::Ok, "")
+ }
+
++fn release_gpu_entry(device: &mut D3d9Device, entry: &GpuRegistryEntry) {
++    let Some(texture) = registry_texture(entry) else { return };
++    let users = device.texture_users.get_mut(texture).expect("registered GPU texture");
++    if *users > 1 {
++        *users -= 1;
++        return;
++    }
++    device.texture_users.remove(texture);
++    device.draw.drop_texture(texture);
++    device.view_cache.borrow_mut().retain(|key, _| &key.texture != texture);
++}
++
++fn register_gpu_entry(device: &mut D3d9Device, id: u32, entry: GpuRegistryEntry) {
++    if let Some(texture) = registry_texture(&entry) {
++        *device.texture_users.entry(texture.clone()).or_default() += 1;
++    }
++    if let Some(previous) = device.registry.insert(id, entry) {
++        release_gpu_entry(device, &previous);
++    }
++}
++
+ pub fn d3d9_unregister_resource(device: &mut D3d9Device, id: u32) -> Status {
+     device.resources.remove(&id);
+-    let released = device.registry.remove(&id);
+-    if let Some(texture) = released.as_ref().and_then(registry_texture) {
+-        device.draw.drop_texture(texture);
+-        if !device
+-            .registry
+-            .values()
+-            .any(|entry| registry_texture(entry) == Some(texture))
+-        {
+-            device
+-                .view_cache
+-                .borrow_mut()
+-                .retain(|key, _| &key.texture != texture);
+-        }
++    if let Some(released) = device.registry.remove(&id) {
++        release_gpu_entry(device, &released);
+     }
+     device.registry_epoch += 1;
+     device.locks.remove(&id);
+@@ -2414,6 +2429,10 @@
+     );
+     device.targets = Some(plan.targets);
+     device.registry = plan.registry;
++    device.texture_users.clear();
++    for texture in device.registry.values().filter_map(registry_texture) {
++        *device.texture_users.entry(texture.clone()).or_default() += 1;
++    }
+     device.registry_epoch += 1;
+     device.present = plan.present;
+     device.display_mode = plan.display_mode;

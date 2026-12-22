@@ -1,0 +1,110 @@
+--- a/host/gpu/fable_pacing_layer.h
++++ b/host/gpu/fable_pacing_layer.h
+@@ -6,38 +6,6 @@
+ #include "fable_pacing.h"
+ #include "fable_spikes.h"
+
+-extern "C" void recomp_set_metal_command_trace(void (*)(const void *, uint32_t));
+-extern "C" void recomp_set_d3d9_frame_trace(void (*)(uint64_t, uint64_t, uint64_t, uint64_t,
+-                                                      uint64_t, uint64_t, uint64_t));
+-static void fable_observe_command(const void *opaque, uint32_t kind) {
+-    const bool tracing = fable_spikes::trace() != nullptr;
+-    const bool measure = kind == 0 && fable_hud::enabled.load(std::memory_order_relaxed);
+-    if (!tracing && !measure) return;
+-    id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)opaque;
+-    const auto selected = fable_spikes::selected;
+-    const auto submitted = tracing ? fable_spikes::stamp() : 0;
+-    const auto thread = tracing ? fable_spikes::thread_id() : 0;
+-    // Read GPUStartTime and GPUEndTime only after Metal reports completion.
+-    // The presentation command is independent of the D3D9 draw commands.
+-    [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+-        if (measure && completed.status == MTLCommandBufferStatusCompleted)
+-            fable_hud::timeline().command(completed.GPUStartTime, completed.GPUEndTime);
+-        if (!tracing) return;
+-        const auto start = uint64_t(completed.GPUStartTime * 1e9);
+-        const auto end = uint64_t(completed.GPUEndTime * 1e9);
+-        fable_spikes::write(fable_spikes::GPU, selected, start, end, submitted,
+-                            kind, completed.status, thread);
+-    }];
+-}
+-static void fable_observe_draws(uint64_t batch, uint64_t draws, uint64_t draw_ns,
+-                                uint64_t geometry_ns, uint64_t module_ns, uint64_t pipeline_ns,
+-                                uint64_t flush_ns) {
+-    const auto time = fable_spikes::stamp();
+-    fable_spikes::write(fable_spikes::Draw, batch, time, time, draws, draw_ns, geometry_ns);
+-    fable_spikes::write(fable_spikes::Shader, batch, time, time, module_ns, pipeline_ns, flush_ns);
+-}
+-
+-extern "C" void recomp_set_metal_drawable_trace(void (*)(const void *));
+ static void fable_observe_drawable(const void *opaque) {
+     auto *trace = fable_pacing::trace();
+     const bool hud = fable_hud::enabled.load(std::memory_order_relaxed);
+@@ -76,11 +44,13 @@
+     }];
+ }
+
+-static void fable_observe_surface() {
+-    fable_hud::installed.store(true);
+-    recomp_set_metal_drawable_trace(fable_observe_drawable);
+-    recomp_set_metal_command_trace(fable_observe_command);
+-    if (fable_spikes::trace()) {
+-        recomp_set_d3d9_frame_trace(fable_observe_draws);
+-    }
+-}
++// No HAL callbacks in this variant. When recording a benchmark, observe
++// nextDrawable on the SDL view's backing layer, without a second surface.
++@interface FableObservedLayer : CAMetalLayer
++@end
++@implementation FableObservedLayer
++- (id<CAMetalDrawable>)nextDrawable {
++    id<CAMetalDrawable> drawable = [super nextDrawable];
++    if (drawable) fable_observe_drawable((__bridge const void *)drawable);
++    return drawable;
++@end
+--- a/host/gpu/wgpu_surface.mm
++++ b/host/gpu/wgpu_surface.mm
+@@ -110,7 +110,31 @@
+         return nullptr;
+     }
+ #if TARGET_OS_OSX
+-    fable_observe_surface();
++    if (fable_pacing::trace() || std::getenv("FABLE_HUD_HZ")) {
++        NSView *hostView = (__bridge NSView *)view;
++        CAMetalLayer *old = (__bridge CAMetalLayer *)surface;
++        if (hostView.layer != old) {
++            SDL_Metal_DestroyView(view);
++            return nullptr;
++        }
++        FableObservedLayer *observed = [FableObservedLayer layer];
++        observed.contentsScale = old.contentsScale;
++        observed.frame = old.frame;
++        observed.opaque = old.opaque;
++        observed.autoresizingMask = old.autoresizingMask;
++        observed.drawableSize = old.drawableSize;
++        observed.displaySyncEnabled = old.displaySyncEnabled;
++        hostView.layer = observed;
++        surface = SDL_Metal_GetLayer(view);
++        if (surface != (__bridge void *)observed) {
++            SDL_Metal_DestroyView(view);
++            return nullptr;
++        }
++        fable_hud::installed.store(true);
++        std::fprintf(stderr, "[wgpu] upstream 30.0.1, observing the SDL backing layer\n");
++    } else {
++        std::fprintf(stderr, "[wgpu] upstream 30.0.1, original SDL backing layer\n");
++    }
+     fable_fx::install();
+ #endif
+     std::lock_guard lock(surface_mutex);
+--- a/host/present_thread.cpp
++++ b/host/present_thread.cpp
+@@ -1168,9 +1168,6 @@
+     auto s = begin(false, true, false);
+ #if RECOMP_MAC_DISPLAY_LINK
+     static const bool registered = [] {
+-        recomp_set_metal_present_duration(+[]() -> double {
+-            return submitting_display_clock ? submitting_display_clock->minimum_duration(double(os_monotonic_ns()) * 1e-9) : 0;
+-        });
+         recomp_set_metal_display_tick(+[](void *surface, double ts) {
+             auto s = active.load();
+             if (!s) return;

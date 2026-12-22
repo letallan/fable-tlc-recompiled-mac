@@ -1,0 +1,275 @@
+--- a/host/CMakeLists.txt
++++ b/host/CMakeLists.txt
+@@ -178,6 +178,7 @@
+                           ${HOST}/controls/editor.cpp ${HOST}/controls/editor_actions.cpp
+                          ${HOST}/controls/pad_mapper.cpp ${HOST}/controls/pad_mapper_editor.cpp
+                          ${HOST}/keypad_layout.cpp ${HOST}/keypad_modifiers.cpp)
++include_directories("${RECOMP_GAME_DIR}/native")
+ set(RECOMP_PRESENT_SOURCES ${HOST}/present_pixels.cpp ${HOST}/present_thread.cpp ${HOST}/compositor.cpp
+                         ${HOST}/ui_layer.cpp ${HOST}/performance_overlay.cpp ${RECOMP_CONTROLS_SOURCES}
+                         ${HOST}/d3d_render.cpp
+--- a/host/gpu/fable_pacing_layer.h
++++ b/host/gpu/fable_pacing_layer.h
+@@ -2,6 +2,7 @@
+ #pragma once
+ #import <Metal/Metal.h>
+ #import <QuartzCore/CAMetalLayer.h>
++#include "fable_hud.h"
+ #include "fable_pacing.h"
+ #include "fable_spikes.h"
+
+@@ -9,13 +10,19 @@
+ extern "C" void recomp_set_d3d9_frame_trace(void (*)(uint64_t, uint64_t, uint64_t, uint64_t,
+                                                       uint64_t, uint64_t, uint64_t));
+ static void fable_observe_command(const void *opaque, uint32_t kind) {
++    const bool tracing = fable_spikes::trace() != nullptr;
++    const bool measure = kind == 0 && fable_hud::enabled.load(std::memory_order_relaxed);
++    if (!tracing && !measure) return;
+     id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)opaque;
+     const auto selected = fable_spikes::selected;
+-    const auto submitted = fable_spikes::stamp();
+-    const auto thread = fable_spikes::thread_id();
++    const auto submitted = tracing ? fable_spikes::stamp() : 0;
++    const auto thread = tracing ? fable_spikes::thread_id() : 0;
+     // Read GPUStartTime and GPUEndTime only after Metal reports completion.
+     // The presentation command is independent of the D3D9 draw commands.
+     [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
++        if (measure && completed.status == MTLCommandBufferStatusCompleted)
++            fable_hud::timeline().command(completed.GPUStartTime, completed.GPUEndTime);
++        if (!tracing) return;
+         const auto start = uint64_t(completed.GPUStartTime * 1e9);
+         const auto end = uint64_t(completed.GPUEndTime * 1e9);
+         fable_spikes::write(fable_spikes::GPU, selected, start, end, submitted,
+@@ -32,12 +39,21 @@
+
+ extern "C" void recomp_set_metal_drawable_trace(void (*)(const void *));
+ static void fable_observe_drawable(const void *opaque) {
++    auto *trace = fable_pacing::trace();
++    const bool hud = fable_hud::enabled.load(std::memory_order_relaxed);
++    if (!trace && !hud) return;
+     id<CAMetalDrawable> drawable = (__bridge id<CAMetalDrawable>)opaque;
+     const auto frame = fable_pacing::current;
+     if (fable_spikes::trace()) {
+         const auto ts = fable_spikes::stamp();
+         fable_spikes::write(fable_spikes::Drawable, frame.id, ts, ts, frame.repeat);
+     }
++    if (hud && frame.id) {
++        [drawable addPresentedHandler:^(id<MTLDrawable> displayed) {
++            fable_hud::timeline().display({frame.id, frame.epoch, displayed.presentedTime, frame.sealed});
++        }];
++    }
++    if (!trace) return;
+     const NSInteger width = drawable.texture.width, height = drawable.texture.height;
+     const BOOL sync = drawable.layer.displaySyncEnabled;
+     fable_pacing::Row info;
+@@ -56,14 +72,15 @@
+         auto row = info;
+         row.presented = time > 0;
+         row.time = row.presented ? time : CACurrentMediaTime();
+-        fable_pacing::trace()->push(row);
++        trace->push(row);
+     }];
+ }
+
+ static void fable_observe_surface() {
+-    if (fable_pacing::trace()) recomp_set_metal_drawable_trace(fable_observe_drawable);
++    fable_hud::installed.store(true);
++    recomp_set_metal_drawable_trace(fable_observe_drawable);
++    recomp_set_metal_command_trace(fable_observe_command);
+     if (fable_spikes::trace()) {
+-        recomp_set_metal_command_trace(fable_observe_command);
+         recomp_set_d3d9_frame_trace(fable_observe_draws);
+     }
+ }
+--- a/host/present_thread.cpp
++++ b/host/present_thread.cpp
+@@ -12,6 +12,7 @@
+ #include "present_surface.h"
+ #include "present_test.h"
+ #include "performance_overlay.h"
++#include "fable_hud.h"
+ #include "d3d_render.h"
+ #include "input_gate.h"
+ #include "../dx/passes.h"
+@@ -901,14 +902,23 @@
+             break;
+         }
+         case RC_TURN_OVERLAYS: {
+-            FramePacingSnapshot snapshot;
+-            {
+-                std::lock_guard lock(mutex);
+-                snapshot = pacing.snapshot(turn.ts, timeline.counters().drops);
+-            }
+-            performance_overlay.draw(device, cb, drawable, turn.drawable.width,
+-                                     turn.drawable.height, snapshot, turn.ts,
+-                                     mods_display_overlay());
++            const int overlay = mods_display_overlay();
++            if (fable_hud::enabled.load(std::memory_order_relaxed) != bool(overlay)) {
++                if (overlay) fable_hud::timeline().reset();
++                fable_hud::enabled.store(bool(overlay));
++            }
++            if (overlay) {
++                FramePacingSnapshot snapshot;
++                if (performance_overlay.needs_update(device, turn.ts, overlay)) {
++                    std::lock_guard lock(mutex);
++                    if (fable_hud::installed.load())
++                        snapshot.drops = timeline.counters().drops;
++                    else
++                        snapshot = pacing.snapshot(turn.ts, timeline.counters().drops);
++                }
++                performance_overlay.draw(device, cb, drawable, turn.drawable.width,
++                                         turn.drawable.height, snapshot, turn.ts, overlay);
++            }
+             const auto controls = host_present_controls();
+             if (controls.wanted)
+                 controls_overlay.draw(device, cb, drawable, turn.drawable.width,
+@@ -944,7 +954,7 @@
+                 fable_spikes::write(fable_spikes::Select, f->frame_id, begin, fable_spikes::stamp(),
+                                     f->status().repeat, uint64_t(ts * 1e9));
+             }
+-            if (turn && fable_pacing::trace()) {
++            if (turn && (fable_pacing::trace() || fable_hud::enabled.load(std::memory_order_relaxed))) {
+                 const auto &f = turn->frame;
+                 const auto state = f->status();
+                 fable_pacing::current = {f->frame_id, f->epoch, bool(state.repeat), state.sealed_ts,
+--- a/host/performance_overlay.h
++++ b/host/performance_overlay.h
+@@ -11,14 +11,17 @@
+ class PerformanceOverlay {
+   public:
+     ~PerformanceOverlay();
++    bool needs_update(gpu::Device *device, double now, int mode) const {
++        return !texture_ || mode != last_mode_ || now - refreshed_ >= .25 || device_ != device;
++    }
+     // Blend the overlay onto `target` (drawable pixels `w` x `h`) inside `cb`.
+     // `mode` 0 draws nothing, 1 the counters, 2 the counters and the graph.
+     void draw(gpu::Device *device, gpu::CommandBuffer cb, gpu::Texture target, int w, int h,
+               const FramePacingSnapshot &s, double now, int mode);
+
+   private:
+-    static constexpr int width = 330, height = 136;
+-    void update(gpu::Device *device, const FramePacingSnapshot &s, int mode);
++    static constexpr int width = 340, height = 154;
++    void update(gpu::Device *device, const FramePacingSnapshot &s, double now, int mode);
+     gpu::Device *device_ = nullptr;
+     gpu::Texture texture_;
+     int texture_h_ = 0;
+--- a/host/performance_overlay.cpp
++++ b/host/performance_overlay.cpp
+@@ -1,4 +1,5 @@
+ #include "performance_overlay.h"
++#include "fable_hud.h"
+ #include "gpu/fable_spikes.h"
+
+ #include "../mods/mods_internal.h"
+@@ -45,45 +46,73 @@
+
+ // Rasterize a pacing snapshot into the overlay texture. The graph uses a fixed
+ // 50 ms scale and marks samples exceeding the selected frame budget.
+-void PerformanceOverlay::update(gpu::Device *device, const FramePacingSnapshot &s, int mode) {
+-    const int used = mode == 2 ? height : 88;
++void PerformanceOverlay::update(gpu::Device *device, const FramePacingSnapshot &fallback, double stamp, int mode) {
++    const bool native = fable_hud::installed.load();
++    const auto hud = native ? fable_hud::timeline().read(stamp) : fable_hud::Reading{};
++    const auto &intervals = native ? hud.intervals : fallback.intervals_ms;
++    const auto fresh = native ? hud.fresh : fallback.new_fps;
++    const auto total = native ? hud.presented : fallback.display_fps;
++    const auto age = native ? hud.age : fallback.age_ms;
++    const auto repeats = native ? hud.repeat : fallback.repeat_percent;
++    static const bool fg = [] {
++        const auto *v = std::getenv("FABLE_FX_INTERPOLATE");
++        return v && !std::strcmp(v, "1");
++    }();
++    const bool separate = fg || hud.generated > 0;
++    const int used = (mode == 2 ? height : 106) - (separate ? 0 : 18);
+     if (fable_spikes::trace()) {
+-        static thread_local uint64_t previous = 0;
+         const auto now = fable_spikes::stamp();
+-        if (now - previous >= 250000000) {
+-            previous = now;
+-            const auto red = std::count_if(s.intervals_ms.begin(), s.intervals_ms.end(),
+-                                            [](double ms) { return ms > 20.0; });
+-            fable_spikes::write(fable_spikes::Graph, fable_spikes::selected, now, now,
+-                                uint64_t(s.new_fps * 1000), uint64_t(s.display_fps * 1000), red);
+-        }
++        const auto red = std::count_if(intervals.begin(), intervals.end(), fable_hud::late);
++        fable_spikes::write(fable_spikes::Graph, fable_spikes::selected, now, now,
++                            uint64_t(fresh * 1000), uint64_t(total * 1000), red);
+     }
+     pixels_.assign(size_t(width) * used * 4, 0);
+     Canvas c{pixels_, width, used};
+     c.fill(0, 0, width, used, 6, 9, 15, 224);
+     char line[64];
+-    snprintf(line, sizeof line, "NEW %5.1f FPS  %s %5.1f", s.new_fps,
+-             device->presentation_timestamps() ? "DSP" : "CMP", s.display_fps);
+-    c.text(10, 6, line, 115, 255, 196);
+-    snprintf(line, sizeof line, "FRAME %5.1f ms P95 %5.1f", s.median_ms, s.p95_ms);
+-    c.text(10, 24, line, 235, 242, 255);
+-    snprintf(line, sizeof line, "GPU %4.1f ms  AGE %4.1f ms", s.gpu_ms, s.age_ms);
++    if (native && !hud.physical) {
++        c.text(10, 6, "NEW   --  FPS  DSP   --", 115, 255, 196);
++    } else {
++        snprintf(line, sizeof line, "NEW %5.1f FPS  %s %5.1f", fresh,
++                 (hud.physical || device->presentation_timestamps()) ? "DSP" : "CMP", total);
++        c.text(10, 6, line, 115, 255, 196);
++    }
++    if (intervals.empty())
++        c.text(10, 24, "FRAME   --  ms P95   --", 235, 242, 255);
++    else {
++        snprintf(line, sizeof line, "FRAME %5.1f ms P95 %5.1f", native ? hud.median : fallback.median_ms,
++                 native ? hud.p95 : fallback.p95_ms);
++        c.text(10, 24, line, 235, 242, 255);
++    }
++    char gpu[20] = "   --";
++    if (hud.gpu >= 0)
++        snprintf(gpu, sizeof gpu, "%4.0f%%", hud.gpu);
++    else if (!native && fallback.gpu_ms > 0)
++        snprintf(gpu, sizeof gpu, "%4.1fms", fallback.gpu_ms);
++    if (age > 0) snprintf(line, sizeof line, "GPU %s    AGE %5.1f ms", gpu, age);
++    else snprintf(line, sizeof line, "GPU %s    AGE    -- ms", gpu);
+     c.text(10, 42, line, 204, 217, 237);
+-    snprintf(line, sizeof line, "RPT %3.0f%% DROP %llu", s.repeat_percent,
+-             (unsigned long long)s.drops);
++    snprintf(line, sizeof line, "RPT %3.0f%% DROP %llu", repeats, (unsigned long long)fallback.drops);
+     c.text(10, 60, line, 204, 217, 237);
++    if (separate) {
++        if (hud.physical)
++            snprintf(line, sizeof line, "FG  %5.1f FPS", hud.generated);
++        else
++            snprintf(line, sizeof line, "FG    --  FPS");
++        c.text(10, 78, line, 197, 165, 255);
++    }
+     if (mode == 2) {
+-        // Fixed 0..50ms axis from the bottom edge. A red bar means a missed budget.
+-        const double budget = 1000.0 / 60.0;
++        const double budget = fable_hud::budget();
+         const int base = used - 13;
+         c.fill(10, base, width - 20, 1, 51, 71, 92, 255);
+-        c.fill(10, base - int(std::min(50.0, budget) * .7), width - 20, 1, 102, 122, 140, 204);
+-        for (size_t i = 0; i < s.intervals_ms.size(); ++i) {
+-            const double ms = s.intervals_ms[i];
+-            const bool late = ms > budget * 1.2;
++        c.fill(10, base - int(budget * .7), width - 20, 1, 102, 122, 140, 204);
++        for (size_t i = 0; i < intervals.size(); ++i) {
++            const double ms = intervals[i];
++            const bool late = fable_hud::late(ms);
++            const bool mid = i < hud.midpoints.size() && hud.midpoints[i];
+             const int bar = int(std::min(50.0, ms) * .7);
+-            c.fill(10 + int(i * 2.55), base - bar, 2, bar, late ? 255 : 77, late ? 102 : 217,
+-                   late ? 77 : 255, 255);
++            c.fill(10 + int(i * 2.67), base - bar, 2, bar, late ? 255 : (mid ? 197 : 77),
++                   late ? 102 : (mid ? 165 : 217), late ? 77 : 255, 255);
+         }
+     }
+     if (device_ != device || !texture_ || texture_h_ != used) {
+@@ -102,8 +131,8 @@
+                               int w, int h, const FramePacingSnapshot &s, double now, int mode) {
+     if (!mode || !device || !target || !cb || w <= 0 || h <= 0)
+         return;
+-    if (!texture_ || mode != last_mode_ || now - refreshed_ >= .25 || device_ != device) {
+-        update(device, s, mode);
++    if (needs_update(device, now, mode)) {
++        update(device, s, now, mode);
+         refreshed_ = now;
+         last_mode_ = mode;
+     }

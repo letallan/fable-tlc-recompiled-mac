@@ -1,0 +1,10 @@
+format=recomp-code-map-v3
+status=complete
+program=strings.dll
+executable_sha256=6591f93ea78b4d6817c688760a6860f8685727324cdaf44d06de848dae0cfb6c
+language=x86:LE:32:default
+image_base=7d200000
+functions=140
+instructions=5897
+instruction_bytes=17149
+provenance=provisional-sweep

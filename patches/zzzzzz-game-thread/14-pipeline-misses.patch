@@ -1,0 +1,94 @@
+--- a/graphics/d3d8-wgpu/src/d3d9/draw.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw.rs
+@@ -77,6 +77,11 @@
+     *ENABLED.get_or_init(|| {
+         std::env::var("RECOMP_D3D9_TRACE_PIPELINES").is_ok_and(|value| value == "1")
+     })
++}
++
++fn trace_pipeline_misses() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| std::env::var_os("FABLE_PRODUCER_TRACE").is_some())
+ }
+
+ fn fingerprint(value: &impl Hash) -> u64 {
+@@ -2365,6 +2370,7 @@
+         gpu: &D3d9Gpu,
+         key: PipelineKey,
+         recipe: PipelineRecipe,
++        on_miss: impl FnOnce(u64, u64, u64),
+     ) -> Result<wgpu::RenderPipeline, RenderError> {
+         if let Some((memo, pipeline)) = &self.pipeline_memo {
+             if *memo == key {
+@@ -2373,7 +2379,12 @@
+         }
+         let pipeline = match self.pipelines.get(&recipe.key()) {
+             Some((compiled, _)) => compiled.pipeline.clone(),
+-            None => self.compile_pipeline(gpu, key.clone(), recipe)?,
++            None => {
++                if trace_pipeline_misses() {
++                    on_miss(self.frame, self.measured_draws, recipe.key().fingerprint());
++                }
++                self.compile_pipeline(gpu, key.clone(), recipe)?
++            }
+         };
+         self.pipeline_memo = Some((key, pipeline.clone()));
+         Ok(pipeline)
+@@ -2400,7 +2411,7 @@
+         };
+         let ms = started.elapsed().as_secs_f64() * 1000.0;
+         self.pipeline_ms += ms;
+-        if trace_compilation() || ms >= 50.0 || result.is_err() {
++        if trace_pipeline_misses() || trace_compilation() || ms >= 50.0 || result.is_err() {
+             eprintln!(
+                 "[d3d9-compile] pipeline-end frame={} recipe={recipe_id:016x} sources={sources:x?} layout={layout:x?} ms={ms:.3} ok={} cached={} buffers={:016x} vertex_layouts={:?} target={:?} primitive={:?} depth={:?} multisample={:?}",
+                 self.frame,
+@@ -3550,7 +3561,13 @@
+                 let family = trace::observe(draw, interface, &key);
+                 memo.trace_pipeline = Some((family, trace::recipe(draw, &key, &recipe).0));
+             }
+-            let pipeline = draw.pipeline(gpu, key, recipe)?;
++            let pipeline = draw.pipeline(gpu, key, recipe, |frame, index, id| {
++                let reason = uber::miss_reason(gpu, state, snapshot, vs, ps);
++                eprintln!(
++                    "[d3d9-miss] frame={frame} draw={index} recipe={id:016x} vs={:016x} ps={:016x} reason={reason:?}",
++                    vs.map_or(0, |s| self::fingerprint(&s.code)), ps.map_or(0, |s| self::fingerprint(&s.code))
++                );
++            })?;
+             memo.pipeline = Some(((buffers, topology, strip_index_format), pipeline.clone()));
+             pipeline
+         }
+@@ -4656,7 +4673,9 @@
+             },
+             descriptor: key.descriptor(),
+         };
+-        draw.pipeline(gpu, key, recipe)
++        draw.pipeline(gpu, key, recipe, |frame, index, id| {
++            eprintln!("[d3d9-miss] frame={frame} draw={index} recipe={id:016x} reason=\"clear\"");
++        })
+     };
+     let color_pipeline = if flags & 1 != 0 || pass_depth.is_some() {
+         Some(clear_pipeline(
+--- a/graphics/d3d8-wgpu/src/d3d9/draw/uber.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw/uber.rs
+@@ -355,6 +355,20 @@
+         }
+     }
+     Ok(true)
++}
++
++pub(super) fn miss_reason(
++    gpu: &D3d9Gpu,
++    state: &D3d9State,
++    snapshot: &DrawSnapshot,
++    vs: Option<&super::super::shader::ShaderRecord>,
++    ps: Option<&super::super::shader::ShaderRecord>,
++) -> String {
++    match coverage(gpu, state, snapshot, vs, ps) {
++        Ok(true) => "unprepared-pipeline-state".to_owned(),
++        Ok(false) => "specialized".to_owned(),
++        Err(why) => why.error().cause.clone(),
++    }
+ }
+
+ pub(super) fn hybrid(gpu: &D3d9Gpu) -> bool {

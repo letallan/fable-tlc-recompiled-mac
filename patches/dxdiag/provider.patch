@@ -1,0 +1,303 @@
+--- a/dx/com.h
++++ b/dx/com.h
+@@ -179,6 +179,8 @@
+     IF_D3D8INDEXBUFFER8,
+     IF_CREATEERRORINFO,
+     IF_ERRORINFO,
++    IF_DXDIAG_PROVIDER,
++    IF_DXDIAG_CONTAINER,
+     IF_COUNT
+ };
+ 
+@@ -269,6 +271,8 @@
+     K_D3D8VERTEXBUFFER, // a vertex buffer's host storage
+     K_D3D8INDEXBUFFER,  // an index buffer's host storage
+     K_ERRORINFO,
++    K_DXDIAG_PROVIDER,
++    K_DXDIAG_CONTAINER,
+ };
+ 
+ // A DirectInput joystick axis's DIPROP_RANGE, DIPROP_DEADZONE and
+@@ -316,6 +320,7 @@
+     // references remain, avoiding device -> bound resource -> device cycles.
+     int32_t internal_refs = 0;
+     bool alive = false;
++    uint32_t diag_node = 0;
+     uint32_t views[IF_COUNT] = {0}; // guest address of each interface view
+     // The first view ever handed out. COM requires QueryInterface(IID_IUnknown)
+     // to return the same pointer for the lifetime of the object, so this is
+--- a/dx/dx.h
++++ b/dx/dx.h
+@@ -34,6 +34,7 @@
+ // Direct3D 8: the factory/device/resource bridge onto the Rust wgpu renderer.
+ void d3d8_register();
+ void d3d8_reset();
++void dxdiag_register();
+ void dsound_register();
+ void dshow_register();
+ void dinput_register();
+--- a/dx/dx.cpp
++++ b/dx/dx.cpp
+@@ -635,6 +635,7 @@
+     dinput_register();
+     xinput_register();
+     dsound_register();
++    dxdiag_register();
+     dshow_register();
+     qmixer_register();
+     mss32_register();
+--- a/dx/CMakeLists.txt
++++ b/dx/CMakeLists.txt
+@@ -1,5 +1,5 @@
+ set(RECOMP_DX_SOURCES
+-  com.cpp dx.cpp host_api.cpp display_stubs.cpp ddraw.cpp d3d.cpp d3d7.cpp d3d11.cpp dxgi.cpp d3dcompiler.cpp
++  com.cpp dx.cpp dxdiag.cpp host_api.cpp display_stubs.cpp ddraw.cpp d3d.cpp d3d7.cpp d3d11.cpp dxgi.cpp d3dcompiler.cpp
+   d3dx10.cpp dsound.cpp dshow.cpp mp3_source.cpp dinput.cpp dinput_joystick.cpp xinput.cpp qmixer.cpp
+   mss32.cpp redbook.cpp avi.cpp waveout.cpp fmod.cpp soundlib.cpp galaxy_stub.cpp riff.cpp wav_source.cpp bink.cpp video_frame.cpp mf_media.cpp
+   mf.cpp weanetr.cpp d3d9.cpp d3dx9_compile.cpp
+--- /dev/null
++++ b/dx/dxdiag.cpp
+@@ -0,0 +1,243 @@
++#include "com.h"
++#include "adapter_profiles.h"
++#include "d3d_bridge.h"
++#include "../runtime/guest.h"
++#include "../runtime/memory.h"
++#include <cstdio>
++#include <algorithm>
++
++namespace {
++enum Node : uint32_t {
++    Provider,
++    Root,
++    System,
++    Displays,
++    Display,
++    DirectSound,
++    SoundDevices,
++    Sound
++};
++struct Child {
++    Node parent, node;
++    const char *name;
++};
++constexpr Child tree[] = {{Root, System, "DxDiag_SystemInfo"},
++                          {Root, Displays, "DxDiag_DisplayDevices"},
++                          {Root, DirectSound, "DxDiag_DirectSound"},
++                          {Displays, Display, "0"},
++                          {DirectSound, SoundDevices, "DxDiag_SoundDevices"},
++                          {SoundDevices, Sound, "0"}};
++
++// These objects expose the same adapter and playback identity as the guest DirectX devices.
++struct Property {
++    std::string name, text;
++    bool numeric = false;
++    uint32_t value = 0;
++};
++std::string hex_id(uint32_t value, unsigned digits) {
++    char text[20];
++    snprintf(text, sizeof text, "0x%0*x", (int)digits, value);
++    return text;
++}
++std::vector<Property> properties(Node node) {
++    if (node == System)
++        return {{"dwDirectXVersionMajor", {}, true, 9},
++                {"dwDirectXVersionMinor", {}, true, 0},
++                {"szDirectXVersionLetter", "c"}};
++    if (node == Sound)
++        return {{"szGuidDeviceID", "{A802C861-E478-4A21-91C8-75D004625836}"},
++                {"szDescription", "Recomp playback device"}};
++    if (node != Display)
++        return {};
++    auto adapter = recomp::d3d::d3d9_adapter_identifier(0);
++    if (adapter.status.code != recomp::d3d::StatusCode::Ok)
++        return {};
++    const auto *profile = adapter_profile();
++    uint32_t version_high = profile ? profile->driver_version_high : adapter.driver_version_high;
++    uint32_t version_low = profile ? profile->driver_version_low : adapter.driver_version_low;
++    char version[56];
++    snprintf(version, sizeof version, "%u.%u.%u.%u", version_high >> 16, version_high & 65535,
++             version_low >> 16, version_low & 65535);
++    return {{"szDeviceName", "\\\\.\\DISPLAY1"},
++            {"szDescription",
++             profile ? std::string(profile->description)
++                     : std::string(adapter.description.data(), adapter.description.size())},
++            {"szDriverName", profile ? profile->driver : "wgpu"},
++            {"szDriverVersion", version},
++            {"szVendorId", hex_id(profile ? profile->vendor_id : adapter.vendor_id, 4)},
++            {"szDeviceId", hex_id(profile ? profile->device_id : adapter.device_id, 4)},
++            {"szSubSysId", hex_id(adapter.sub_sys_id, 8)},
++            {"szRevisionId", hex_id(adapter.revision, 2)},
++            {"dwWHQLLevel", {}, true, adapter.whql_level},
++            {"szDeviceIdentifier", "{00000000-0000-0000-0000-000000000000}"}};
++}
++bool valid(uint32_t address, uint32_t size) {
++    return address && gm_valid(address, size);
++}
++ComObj *provider() {
++    return com_new(K_DXDIAG_PROVIDER);
++}
++ComObj *container(X86 *cpu) {
++    return com_this_arg(cpu, IF_DXDIAG_CONTAINER);
++}
++void initialize(X86 *cpu) {
++    auto *self = com_this_arg(cpu, IF_DXDIAG_PROVIDER);
++    uint32_t p = arg(cpu, 1);
++    if (!self || !valid(p, 16) || rd32(p) != 16 || rd32(p + 4) != 111 || rd32(p + 12)) {
++        com_ret(cpu, E_INVALIDARG);
++        return;
++    }
++    self->diag_node = Root;
++    com_ret(cpu, S_OK);
++}
++void write_container(X86 *cpu, Node node, uint32_t out) {
++    if (!valid(out, 4)) {
++        com_ret(cpu, E_INVALIDARG);
++        return;
++    }
++    auto *object = com_new(K_DXDIAG_CONTAINER);
++    object->diag_node = node;
++    uint32_t view = com_view(object, IF_DXDIAG_CONTAINER);
++    if (!view)
++        com_release(object);
++    wr32(out, view);
++    com_ret(cpu, view ? S_OK : E_OUTOFMEMORY);
++}
++void root(X86 *cpu) {
++    auto *self = com_this_arg(cpu, IF_DXDIAG_PROVIDER);
++    if (!self || self->diag_node != Root) {
++        com_ret(cpu, E_INVALIDARG);
++        return;
++    }
++    write_container(cpu, Root, arg(cpu, 1));
++}
++void child(X86 *cpu) {
++    auto *self = container(cpu);
++    uint32_t name = arg(cpu, 1), out = arg(cpu, 2);
++    if (!self || !valid(name, 2) || !valid(out, 4)) {
++        com_ret(cpu, E_INVALIDARG);
++        return;
++    }
++    wr32(out, 0);
++    std::string full = gm_wstr(name);
++    Node node = Node(self->diag_node);
++    size_t pos = 0;
++    for (;;) {
++        auto sep = full.find('.', pos);
++        auto part = full.substr(pos, sep - pos);
++        auto next = std::find_if(std::begin(tree), std::end(tree), [&](const Child &i) {
++            return i.parent == node && i.name == part;
++        });
++        if (next == std::end(tree)) {
++            com_ret(cpu, E_INVALIDARG);
++            return;
++        }
++        node = next->node;
++        if (sep == std::string::npos)
++            break;
++        pos = sep + 1;
++    }
++    write_container(cpu, node, out);
++}
++std::vector<std::string> names(Node node, bool props) {
++    std::vector<std::string> result;
++    if (props) {
++        for (const auto &p : properties(node))
++            result.push_back(p.name);
++    } else {
++        for (const auto &c : tree)
++            if (c.parent == node)
++                result.emplace_back(c.name);
++    }
++    return result;
++}
++template <bool Props> void count(X86 *cpu) {
++    auto *self = container(cpu);
++    uint32_t out = arg(cpu, 1);
++    if (!self || !valid(out, 4)) {
++        com_ret(cpu, E_INVALIDARG);
++        return;
++    }
++    wr32(out, static_cast<uint32_t>(names(Node(self->diag_node), Props).size()));
++    com_ret(cpu, S_OK);
++}
++template <bool Props> void enumerate(X86 *cpu) {
++    auto *self = container(cpu);
++    if (!self) {
++        com_ret(cpu, E_INVALIDARG);
++        return;
++    }
++    const auto items = names(Node(self->diag_node), Props);
++    uint32_t i = arg(cpu, 1), out = arg(cpu, 2), cap = arg(cpu, 3);
++    if (i >= items.size() || !cap || cap > GUEST_SIZE / 2 || !valid(out, cap * 2)) {
++        com_ret(cpu, E_INVALIDARG);
++        return;
++    }
++    gm_put_wstr(out, items[i], cap);
++    com_ret(cpu, cap > items[i].size() ? S_OK : 0x8007007a);
++}
++void property(X86 *cpu) {
++    auto *self = container(cpu);
++    uint32_t name = arg(cpu, 1), variant = arg(cpu, 2);
++    if (!self || !valid(name, 2) || !valid(variant, 16)) {
++        com_ret(cpu, E_INVALIDARG);
++        return;
++    }
++    std::string key = gm_wstr(name);
++    for (const auto &p : properties(Node(self->diag_node))) {
++        if (p.name != key)
++            continue;
++        memset(gm_ptr(variant), 0, 16);
++        if (p.numeric) {
++            wr16(variant, 19); // VT_UI4
++            wr32(variant + 8, p.value);
++        } else {
++            // SysFreeString releases the length-prefixed UTF-16 allocation in the guest heap.
++            uint32_t units = static_cast<uint32_t>(p.text.size());
++            uint32_t base = heap_alloc(6 + 2 * units, true);
++            if (!base) {
++                com_ret(cpu, E_OUTOFMEMORY);
++                return;
++            }
++            uint32_t length = gm_put_wstr(base + 4, p.text, units + 1);
++            wr32(base, length * 2);
++            wr16(variant, 8); // VT_BSTR
++            wr32(variant + 8, base + 4);
++        }
++        com_ret(cpu, S_OK);
++        return;
++    }
++    com_ret(cpu, E_INVALIDARG);
++}
++constexpr uint8_t provider_id[] = {0xb0, 0x4c, 0x6b, 0x9c, 0xf8, 0x23, 0xcc, 0x49,
++                                   0xa3, 0xed, 0x45, 0xa5, 0x50, 0x00, 0xa6, 0xd2};
++constexpr uint8_t container_id[] = {0x2f, 0x46, 0x0f, 0x7d, 0x64, 0x40, 0x62, 0x48,
++                                    0xbc, 0x7f, 0x93, 0x3e, 0x50, 0x58, 0xc1, 0x0f};
++constexpr uint8_t class_id[] = {0x71, 0x80, 0x5b, 0xa6, 0xfe, 0x3b, 0x13, 0x42,
++                                0x9a, 0x5b, 0x49, 0x1d, 0xa4, 0x46, 0x1c, 0xa7};
++} // namespace
++void dxdiag_register() {
++    static const ComMethod provider_methods[] = {{"QueryInterface", 3, com_QueryInterface},
++                                                 {"AddRef", 1, com_AddRef},
++                                                 {"Release", 1, com_Release},
++                                                 {"Initialize", 2, initialize},
++                                                 {"GetRootContainer", 2, root}};
++    static const ComMethod container_methods[] = {{"QueryInterface", 3, com_QueryInterface},
++                                                  {"AddRef", 1, com_AddRef},
++                                                  {"Release", 1, com_Release},
++                                                  {"GetNumberOfChildContainers", 2, count<false>},
++                                                  {"EnumChildContainerNames", 4, enumerate<false>},
++                                                  {"GetChildContainer", 3, child},
++                                                  {"GetNumberOfProps", 2, count<true>},
++                                                  {"EnumPropNames", 4, enumerate<true>},
++                                                  {"GetProp", 3, property}};
++    com_define(IF_DXDIAG_PROVIDER, "dxdiagn.dll", "IDxDiagProvider", provider_methods,
++               std::size(provider_methods));
++    com_define(IF_DXDIAG_CONTAINER, "dxdiagn.dll", "IDxDiagContainer", container_methods,
++               std::size(container_methods));
++    com_bind(IF_DXDIAG_PROVIDER, K_DXDIAG_PROVIDER);
++    com_bind(IF_DXDIAG_CONTAINER, K_DXDIAG_CONTAINER);
++    com_register_iid(IF_DXDIAG_PROVIDER, provider_id);
++    com_register_iid(IF_DXDIAG_CONTAINER, container_id);
++    com_register_class(class_id, "DxDiagProvider", IF_DXDIAG_PROVIDER, provider);
++}

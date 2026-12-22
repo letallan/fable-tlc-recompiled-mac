@@ -1,0 +1,193 @@
+--- a/graphics/d3d8-wgpu/src/d3d9/draw.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw.rs
+@@ -2034,6 +2034,8 @@
+     inventory_programs: std::collections::BTreeSet<Arc<[u32]>>,
+     interpreter_programs: uber::ProgramCache,
+     compiler: Option<crate::render::compile::Compiler>,
++    fable_warm: Option<crate::render::compile::Compiler>,
++    warmed: FastMap<u64, ()>,
+     specialization: uber::RecipeCache,
+     residual_reasons: FastMap<String, u64>,
+     interpreter_draws: u64,
+@@ -2074,6 +2076,8 @@
+
+     fn clear(&mut self, reason: &str) {
+         self.log_cache_clear(reason);
++        self.fable_warm = None;
++        self.warmed.clear();
+         self.memos.clear();
+         self.memo_capture.clear();
+         self.feedback_copies.clear();
+@@ -2102,6 +2106,7 @@
+                   self.fable_flush_ns);
+             self.fable_flush_ns = 0;
+         }
++        self.collect_fable();
+         stats::end_frame();
+         self.memo_capture.end_frame(self.frame);
+         if uber::hybrid(gpu) {
+@@ -2365,11 +2370,110 @@
+         Ok(layout)
+     }
+
++    // Steam shader bank. Treat fingerprints only as hints. The pipeline
++    // cache always looks up the complete key, including actual shader words.
++    // The game never waits for a prediction; a late/missing one uses the
++    // normal synchronous path. No speculative state is bound to the device.
++    fn predict_fable(
++        &mut self,
++        gpu: &D3d9Gpu,
++        objects: &super::shader::D3d9Objects,
++        recipe: &PipelineRecipe,
++        base: u64,
++    ) {
++        use wgpu::{Face, PrimitiveTopology, StencilOperation};
++        let expected = match base {
++            0x1c0213d5da396db2 => 0x003fb5bc77f4c2f6, // skinned mesh
++            0x984b09345a6114f5 => 0xfef2dd5af4b3fda7, // outline list
++            0xca34096238fdf40f => 0x8bc7d9aa6ee1d98f,
++            0x4da91a9d3958d26c => 0xc49053862773e520, // culled mesh
++            0x2981ea36813624d3 => 0xbe24670e444d8c36, // env stencil
++            0x50bd75f3d35c5791 => 0x5b17f56f0c81d3ae, // depth only
++            0xe6123d45367d70e6 => 0x6f1099c8c63fb6cc, // mesh lighting
++            0xebec609b42a4f611 => 0xc6e9d5550cbabf1e, // sprite lighting
++            _ => return,
++        };
++        if !uber::hybrid(gpu) {
++            return;
++        }
++        let mut next = recipe.clone();
++        let d = &mut next.descriptor;
++        match base {
++            0x1c0213d5da396db2 | 0x984b09345a6114f5 | 0xca34096238fdf40f => {
++                d.primitive.topology = PrimitiveTopology::TriangleList;
++                d.primitive.strip_index_format = None;
++            }
++            0x4da91a9d3958d26c => d.primitive.cull_mode = Some(Face::Back),
++            0x2981ea36813624d3 => {
++                let Some(depth) = &mut d.depth else { return };
++                depth.stencil.front.pass_op = StencilOperation::Replace;
++                depth.stencil.back.pass_op = StencilOperation::Replace;
++                depth.stencil.read_mask = u32::MAX;
++                depth.stencil.write_mask = 14;
++            }
++            0x50bd75f3d35c5791 => {
++                let Some(target) = &mut d.target else { return };
++                target.write_mask = wgpu::ColorWrites::empty();
++            }
++            _ => {
++                let variant = match base {
++                    0xe6123d45367d70e6 => 0x777d1c4bdaa17303,
++                    0xebec609b42a4f611 => 0xc14df23a276d9da5,
++                    _ => return,
++                };
++                let Some(shader) = objects.shaders.values().find(|s|
++                    !s.pixel && s.key.bank_id() == variant
++                ) else { return };
++                let ShaderRecipe::Program { key, program, .. } = &mut next.shaders[0] else { return };
++                *key = shader.key.clone();
++                *program = Arc::clone(&shader.program);
++            }
++        }
++        let key = next.key();
++        if key.fingerprint() != expected || self.pipelines.get(&key).is_some() {
++            return;
++        }
++        if self.fable_warm.is_none() {
++            self.fable_warm = crate::render::compile::Compiler::new(
++                gpu.device.clone(),
++                crate::render::compile::Limits { queued: 12, recipe_bytes: 2 << 20 },
++                trace_pipeline_misses(),
++            ).ok();
++        }
++        if let Some(worker) = &mut self.fable_warm {
++            if let Err(e) = worker.request(&key, &next, self.frame) {
++                eprintln!("[fable-warm] request failed {e:?}");
++                self.fable_warm = None;
++            }
++        }
++    }
++
++    fn collect_fable(&mut self) {
++        let Some(worker) = &mut self.fable_warm else { return };
++        match worker.publish(self.frame) {
++            Ok(ready) => {
++                for (recipe, compiled) in ready {
++                    if self.pipelines.get(&recipe.key()).is_none() {
++                        if trace_pipeline_misses() {
++                            self.warmed.insert(recipe.key().fingerprint(), ());
++                        }
++                        self.cache_pipeline(recipe, compiled);
++                    }
++                }
++            }
++            Err(e) => {
++                eprintln!("[fable-warm] worker stopped {e:?}");
++                self.fable_warm = None;
++            }
++        }
++    }
++
+     fn pipeline(
+         &mut self,
+         gpu: &D3d9Gpu,
+         key: PipelineKey,
+         recipe: PipelineRecipe,
++        objects: Option<&super::shader::D3d9Objects>,
+         on_miss: impl FnOnce(u64, u64, u64),
+     ) -> Result<wgpu::RenderPipeline, RenderError> {
+         if let Some((memo, pipeline)) = &self.pipeline_memo {
+@@ -2377,11 +2481,20 @@
+                 return Ok(pipeline.clone());
+             }
+         }
+-        let pipeline = match self.pipelines.get(&recipe.key()) {
+-            Some((compiled, _)) => compiled.pipeline.clone(),
++        let recipe_key = recipe.key();
++        let pipeline = match self.pipelines.get(&recipe_key) {
++            Some((compiled, _)) => {
++                if !self.warmed.is_empty() && self.warmed.remove(&recipe_key.fingerprint()).is_some() {
++                    eprintln!("[fable-warm] consumed frame={} recipe={:016x}", self.frame, recipe_key.fingerprint());
++                }
++                compiled.pipeline.clone()
++            }
+             None => {
+                 if trace_pipeline_misses() {
+                     on_miss(self.frame, self.measured_draws, recipe.key().fingerprint());
++                }
++                if let Some(objects) = objects {
++                    self.predict_fable(gpu, objects, &recipe, recipe.key().fingerprint());
+                 }
+                 self.compile_pipeline(gpu, key.clone(), recipe)?
+             }
+@@ -3561,7 +3674,7 @@
+                 let family = trace::observe(draw, interface, &key);
+                 memo.trace_pipeline = Some((family, trace::recipe(draw, &key, &recipe).0));
+             }
+-            let pipeline = draw.pipeline(gpu, key, recipe, |frame, index, id| {
++            let pipeline = draw.pipeline(gpu, key, recipe, Some(objects), |frame, index, id| {
+                 let reason = uber::miss_reason(gpu, state, snapshot, vs, ps);
+                 eprintln!(
+                     "[d3d9-miss] frame={frame} draw={index} recipe={id:016x} vs={:016x} ps={:016x} reason={reason:?}",
+@@ -4673,7 +4786,7 @@
+             },
+             descriptor: key.descriptor(),
+         };
+-        draw.pipeline(gpu, key, recipe, |frame, index, id| {
++        draw.pipeline(gpu, key, recipe, None, |frame, index, id| {
+             eprintln!("[d3d9-miss] frame={frame} draw={index} recipe={id:016x} reason=\"clear\"");
+         })
+     };
+--- a/graphics/d3d8-wgpu/src/shader/identity.rs
++++ b/graphics/d3d8-wgpu/src/shader/identity.rs
+@@ -10,6 +10,10 @@
+ }
+
+ impl ProgramKey {
++    pub(crate) fn bank_id(&self) -> u64 {
++        self.fingerprint
++    }
++
+     pub(crate) fn byte_len(&self) -> usize {
+         self.words.len() * 4
+     }

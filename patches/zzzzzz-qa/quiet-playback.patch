@@ -1,0 +1,22 @@
+--- a/host/audio/sdl_sink.cpp
++++ b/host/audio/sdl_sink.cpp
+@@ -53,6 +53,19 @@
+             fprintf(stderr, "[host] audio: no playback device: %s\n", SDL_GetError());
+             return false;
+         }
++        // QA sessions only. Apply after the mixer and captures, before the
++        // first device callback. This also covers movies before profile load.
++        const char *quiet = os_getenv("FABLE_QA_QUIET");
++        if (quiet && !strcmp(quiet, "1")) {
++            if (!SDL_SetAudioStreamGain(stream_, 0.1f)) {
++                fprintf(stderr, "[host] audio: QA gain failed: %s\n", SDL_GetError());
++                SDL_DestroyAudioStream(stream_);
++                stream_ = nullptr;
++                return false;
++            }
++            fprintf(stderr, "[host] audio: QA playback gain %.3f\n",
++                    double(SDL_GetAudioStreamGain(stream_)));
++        }
+         SDL_AudioSpec device{};
+         int frames = 0;
+         SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, &frames);

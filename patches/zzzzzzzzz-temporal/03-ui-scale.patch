@@ -1,0 +1,191 @@
+--- a/runtime/fable_ui.h
++++ b/runtime/fable_ui.h
+@@ -0,0 +1,48 @@
++#pragma once
++#include <cstdint>
++#include <cstdlib>
++
++namespace fable_ui {
++// The stock front end runs at 1024x768. Do not change its buttons or
++// any of the game's square render targets. Leave at least 960x720 for
++// menus on gameplay screens. Match DisplayMode in GameProfile.swift.
++struct Layout {
++    uint32_t owner, width, height, logical_w, logical_h;
++    static constexpr uint32_t convert(uint32_t value, uint32_t src, uint32_t dst) {
++        return uint32_t((uint64_t(value) * dst + src / 2) / src);
++    }
++    bool fits(uint32_t x, uint32_t y, uint32_t w, uint32_t h) const {
++        return owner && x < logical_w && y < logical_h && w && h &&
++               w <= logical_w - x && h <= logical_h - y;
++    }
++    template<class V> void viewport(V &v) const {
++        if (!fits(v.x, v.y, v.width, v.height)) return;
++        // Transform both edges so adjoining viewports share a pixel boundary.
++        const auto right = convert(v.x + v.width, logical_w, width);
++        const auto bottom = convert(v.y + v.height, logical_h, height);
++        v.x = convert(v.x, logical_w, width);
++        v.y = convert(v.y, logical_h, height);
++        v.width = right - v.x;
++        v.height = bottom - v.y;
++    }
++};
++inline thread_local Layout current{};
++
++inline uint32_t preference(const char *text) {
++    if (!text || text[0] < '1' || text[0] > '3' || text[1] < '0' || text[1] > '9' ||
++        text[2] < '0' || text[2] > '9' || text[3] != 0) return 0;
++    const unsigned p = (text[0]-'0')*100 + (text[1]-'0')*10 + text[2]-'0';
++    return p > 100 && p <= 300 ? p : 0;
++}
++
++inline Layout calculate(uint32_t owner, uint32_t w, uint32_t h, uint32_t percent) {
++    if (!owner || w <= h || w < 1152 || w > 8192 || h < 800 ||
++        percent <= 100 || percent > 300) return {};
++    if (percent > w * 100 / 960) percent = w * 100 / 960;
++    if (percent > h * 100 / 720) percent = h * 100 / 720;
++    // Snap the closest whole percentage to the exact Full HD layout.
++    const uint32_t logical_h = (h * 100 + 540) / 1080 == percent
++        ? 1080 : Layout::convert(h, percent, 100);
++    return {owner, w, h, Layout::convert(w, h, logical_h), logical_h};
++}
++} // namespace fable_ui
+--- a/runtime/call_trace.cpp
++++ b/runtime/call_trace.cpp
+@@ -23,6 +23,7 @@
+ // * Nothing here allocates or holds a C++ owner across the guest call: a guest
+ //   longjmp can cross these frames, and the state is process-lifetime POD.
+ #include "call_trace.h"
++#include "fable_ui.h"
+ #include "game_config.h"
+ #include "../host/gpu/fable_pacing.h"
+ #include "../host/gpu/fable_spikes.h"
+@@ -92,6 +93,7 @@
+     bool trace_action;
+     bool measurement_display;
+     bool shadow_resolution;
++    uint32_t ui_percent;
+     uint32_t index; // index into the owning table
+     const RecompModule *module;
+     char label[kLabelCap];
+@@ -411,6 +413,35 @@
+         trace_hero(c->r[R_EAX]);
+         return;
+     }
++    if (st->ui_percent) {
++        // Steam 41dc9109. Set UI units before CDisplayManager computes
++        // its fixed-point factors for the back buffer. A texture bind
++        // (009bf1ab) ends this scope, even for full-size textures.
++        const uint32_t caller = read_stack(c->r[R_ESP], 0);
++        const uint32_t display = c->r[R_ECX];
++        auto &layout = fable_ui::current;
++        layout = {};
++        if ((caller == 0x009bf265u || caller == 0x009c103au) &&
++            display && gm_valid(display, 0x1f4)) {
++            layout = fable_ui::calculate(display, rd32(display + 0x194),
++                                        rd32(display + 0x198), st->ui_percent);
++            if (layout.owner) {
++                wr32(display + 0x194, layout.logical_w);
++                wr32(display + 0x198, layout.logical_h);
++                static const bool trace = getenv("FABLE_TRACE_UI") != nullptr;
++                static thread_local uint32_t previous;
++                const uint32_t extent = (layout.width << 16) | layout.height;
++                if (trace && previous != extent) {
++                    previous = extent;
++                    fprintf(stderr, "[fable-ui] display=%ux%u logical=%ux%u request=%u\n",
++                            layout.width, layout.height, layout.logical_w, layout.logical_h, st->ui_percent);
++                }
++            }
++        }
++        if (st->next) st->next(c, st->index);
++        else recomp_base_ptrs[st->index](c);
++        return;
++    }
+     if (st->shadow_resolution) {
+         // Steam 41dc9109. The original constructor and detail setter share
+         // this allocator. +338 supplies both the packed colour texture and
+@@ -743,7 +774,9 @@
+     const char *map_size = getenv("FABLE_SHADOW_SIZE");
+     const bool shadow_hd = strcmp(RECOMP_GAME_ID, "fable-tlc") == 0 &&
+                            map_size && strcmp(map_size, "2048") == 0;
+-    if ((!spec || !*spec) && !pace && !set_mode && !trace_player && !shadow_hd)
++    const uint32_t ui_percent = !strcmp(RECOMP_GAME_ID, "fable-tlc")
++        ? fable_ui::preference(getenv("FABLE_UI_SCALE")) : 0;
++    if ((!spec || !*spec) && !pace && !set_mode && !trace_player && !shadow_hd && !ui_percent)
+         return;
+     if (!RECOMP_CALL_HOOKS) {
+         fprintf(stderr, "[recomp] RECOMP_TRACE_CALLS ignored: this build has no call hooks "
+@@ -792,6 +825,11 @@
+             if (g_trace_count > slot) g_traces[slot].measurement_display = true;
+         }
+     }
++    if (ui_percent) {
++        const uint32_t slot = g_trace_count;
++        arm(nullptr, 0x009be980u, "Fable UI coordinates", nullptr, 0);
++        if (g_trace_count > slot) g_traces[slot].ui_percent = ui_percent;
++    }
+     if (shadow_hd) {
+         const uint32_t slot = g_trace_count;
+         arm(nullptr, 0x00b4f8e0u, "Fable shadow map allocation", nullptr, 0);
+--- a/dx/d3d9.cpp
++++ b/dx/d3d9.cpp
+@@ -1,4 +1,5 @@
+ #include "fable_legacy_shader.h"
++#include "../runtime/fable_ui.h"
+ #include "fable_point_shader.h"
+ #include "adapter_profiles.h"
+ #include "com.h"
+@@ -764,7 +765,14 @@
+         com_ret(c, D3DERR_INVALIDCALL);
+         return;
+     }
+-    com_ret(c, bridge_result(
+-                   c, dev->d3d9_device->set_scissor((int32_t)rd32(r), (int32_t)rd32(r + 4),
+-                                                    (int32_t)rd32(r + 8), (int32_t)rd32(r + 12))));
++    uint32_t l = rd32(r), t = rd32(r + 4), right = rd32(r + 8), bottom = rd32(r + 12);
++    const auto &layout = fable_ui::current;
++    if (layout.fits(l, t, right - l, bottom - t)) {
++        l = layout.convert(l, layout.logical_w, layout.width);
++        t = layout.convert(t, layout.logical_h, layout.height);
++        right = layout.convert(right, layout.logical_w, layout.width);
++        bottom = layout.convert(bottom, layout.logical_h, layout.height);
++    }
++    com_ret(c, bridge_result(c, dev->d3d9_device->set_scissor(
++        (int32_t)l, (int32_t)t, (int32_t)right, (int32_t)bottom)));
+ }
+@@ -6445,6 +6453,11 @@
+     viewport.y = rd32(v + 4);
+     viewport.width = rd32(v + 8);
+     viewport.height = rd32(v + 12);
++    // Only the pinned display manager submits its embedded rectangle
++    // through this call. The game retains logical bounds for hit testing.
++    const auto &layout = fable_ui::current;
++    if (layout.owner && v == layout.owner + 0x1dc && rd32(c->r[R_ESP]) == 0x009bf0e9)
++        layout.viewport(viewport);
+     fable_shadow::trace_target(c, "viewport", viewport.width, viewport.height, 0, 0);
+     memcpy(&viewport.min_z, gm_ptr(v + 16), 4);
+     memcpy(&viewport.max_z, gm_ptr(v + 20), 4);
+@@ -6727,6 +6740,13 @@
+     }
+     recomp::d3d::D3d9ScissorResult result = dev->d3d9_device->scissor();
+     if (d3d_bridge_ok(result.status)) {
++        const auto &layout = fable_ui::current;
++        if (layout.owner) {
++            result.left = layout.convert(result.left, layout.width, layout.logical_w);
++            result.right = layout.convert(result.right, layout.width, layout.logical_w);
++            result.top = layout.convert(result.top, layout.height, layout.logical_h);
++            result.bottom = layout.convert(result.bottom, layout.height, layout.logical_h);
++        }
+         wr32(out, (uint32_t)result.left);
+         wr32(out + 4, (uint32_t)result.top);
+         wr32(out + 8, (uint32_t)result.right);
+--- a/host/Info.plist.in
++++ b/host/Info.plist.in
+@@ -24,6 +24,8 @@
+     <string>public.app-category.role-playing-games</string>
+     <key>FableMetalFXVersion</key>
+     <integer>3</integer>
++    <key>FableUIScaling</key>
++    <true/>
+     <key>FableShadowMapMax</key>
+     <integer>2048</integer>
+     <key>LSSupportsGameMode</key>

@@ -1,0 +1,110 @@
+--- /dev/null
++++ b/host/gpu/fable_producer.h
+@@ -0,0 +1,51 @@
++// Optional, frame-level producer measurements. No per-draw clocks or input hooks.
++#pragma once
++#include "fable_spikes.h"
++#include <sys/resource.h>
++
++namespace fable_producer {
++struct Sample {
++    uint64_t id, time_ns, cpu_ns;
++    uint32_t draws;
++    int64_t minor, major, voluntary, involuntary;
++};
++inline bool emit(FILE *out, const Sample &s) {
++    return std::fprintf(out, "%llu,%llu,%llu,%u,%lld,%lld,%lld,%lld\n",
++                        (unsigned long long)s.id, (unsigned long long)s.time_ns,
++                        (unsigned long long)s.cpu_ns, s.draws, (long long)s.minor,
++                        (long long)s.major, (long long)s.voluntary,
++                        (long long)s.involuntary) > 0;
++}
++using Queue = fable_qa::TraceQueue<Sample, 2048>;
++inline Queue *trace() {
++    static Queue *queue = []() -> Queue * {
++        const char *path = std::getenv("FABLE_PRODUCER_TRACE");
++        if (!path || !*path) return nullptr;
++        FILE *out = std::fopen(path, "wx");
++        if (!out) {
++            std::fprintf(stderr, "[fable-qa] invalid trace producer.csv open\n");
++            return nullptr;
++        }
++        std::fputs("frame_id,time_ns,cpu_ns,draw_total,minor_faults,major_faults,voluntary,involuntary\n", out);
++        auto *q = new Queue(out, "producer.csv", emit);
++        if (std::atexit([] { trace()->finish(); }) != 0) std::abort();
++        return q;
++    }();
++    return queue;
++}
++inline void measured(uint64_t id, uint32_t draws) {
++    auto *q = trace();
++    if (!q) return;
++    // CPU time is per producer thread. Resource counters are process-wide,
++    // so overlap alone cannot attribute a fault to a particular function.
++    Sample row{id, fable_spikes::stamp(), fable_spikes::cpu(), draws, -1, -1, -1, -1};
++    struct rusage usage{};
++    if (getrusage(RUSAGE_SELF, &usage) == 0) {
++        row.minor = usage.ru_minflt;
++        row.major = usage.ru_majflt;
++        row.voluntary = usage.ru_nvcsw;
++        row.involuntary = usage.ru_nivcsw;
++    }
++    q->push(row);
++}
++}
+--- a/host/present_thread.cpp
++++ b/host/present_thread.cpp
+@@ -457,8 +457,8 @@
+         f->cls = cls;
+         f->had_draws = had_draws;
+         rc_frame_seal(f->state, now(), prefix_pending);
++        fable_spikes::last_seal = id;
+         if (fable_spikes::trace()) {
+-            fable_spikes::last_seal = id;
+             const auto time = fable_spikes::stamp();
+             fable_spikes::write(fable_spikes::Seal, id, time, time, mailbox.size(), timeline.size());
+         }
+--- a/dx/d3d9.cpp
++++ b/dx/d3d9.cpp
+@@ -6,6 +6,7 @@
+ #include "../runtime/guest.h"
+ #include "../runtime/memory.h"
+ #include "../host/gpu/fable_samples.h"
++#include "../host/gpu/fable_producer.h"
+ #include "host_api.h"
+ #include "frame_dump.h"
+ #include "d3d9_constants.inc"
+@@ -27,6 +28,8 @@
+ #include <initializer_list>
+ #include <cstdlib>
+ #include <cmath>
++
++static uint32_t g_draws = 0;
+
+ #define MAKE_D3DHRESULT(code) (0x88760000u | (uint32_t)(code))
+ static const uint32_t D3D_OK9 = 0u;
+@@ -1084,6 +1087,7 @@
+ // buffer goes to the host as a 32-bit frame: the first thing this module puts
+ // on screen.
+ void Dev_Present(X86 *c) {
++    const auto previous_seal = fable_spikes::last_seal;
+     const bool tracing = fable_spikes::trace();
+     if (tracing) { static fable_spikes::Sampler sampler; }
+     const auto begin = tracing ? fable_spikes::stamp() : 0;
+@@ -1178,6 +1182,8 @@
+     const auto slept = tracing ? fable_spikes::stamp() : 0;
+     if (delay > 0)
+         guest_sleep_ms((uint32_t)(delay * 1000.0));
++    if (presented && fable_spikes::last_seal != previous_seal)
++        fable_producer::measured(fable_spikes::last_seal, g_draws);
+     if (tracing && presented)
+         fable_spikes::application_present(begin, cpu_begin, handoff, handed, slept, interval,
+                                           present_params.fullscreen_refresh_rate);
+@@ -5289,7 +5295,6 @@
+     com_ret(c, bridge_result(c, status));
+ }
+
+-static uint32_t g_draws = 0;
+
+ static const char *prim_name(uint32_t type) {
+     switch (type) {

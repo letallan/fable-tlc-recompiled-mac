@@ -1,0 +1,59 @@
+--- a/runtime/kernel32.cpp
++++ b/runtime/kernel32.cpp
+@@ -2342,6 +2342,7 @@
+     X86 ctx{};
+     uint32_t stack_lo = 0, stack_hi = 0;
+     uint32_t teb = TEB_BASE, tls = TLS_BASE;
++    uint32_t fiber_record = 0;
+     OsThreadId tid = 0;
+     bool is_main = false;
+     bool spawned = false; // a host thread exists for it
+@@ -3678,8 +3679,14 @@
+     g_sched_m.lock();
+     bool have_baton = g_baton == t->index;
+     g_sched_m.unlock();
+-    if (have_baton)
++    if (have_baton) {
+         oleaut32_thread_exit(guest_current_context());
++        if (t->fiber_record) {
++            wr32(t->teb + 0x10, 0);
++            heap_free(t->fiber_record);
++            t->fiber_record = 0;
++        }
++    }
+     // Last, so that mod code running in the unwind or the observer still sees
+     // a guest thread holding the baton, which is what it is.
+     t_is_guest = false;
+@@ -4115,6 +4122,24 @@
+ }
+ void k_GetCurrentProcess(X86 *c) {
+     set_eax(c, 0xffffffffu);
++}
++void k_ConvertThreadToFiber(X86 *c) {
++    auto *thread = cur_thread();
++    if (!thread || thread->fiber_record) {
++        set_last_error(thread ? 1280 : 6); // ERROR_ALREADY_FIBER or ERROR_INVALID_HANDLE
++        set_eax(c, 0);
++        return;
++    }
++    // GetCurrentFiber reads the TIB's FiberData. GetFiberData dereferences its first word.
++    uint32_t record = heap_alloc(4, true);
++    if (!record) {
++        set_last_error(8);
++    } else {
++        wr32(record, arg(c, 0));
++        wr32(c->fs_base + 0x10, record);
++        thread->fiber_record = record;
++    }
++    set_eax(c, record);
+ }
+ void k_GetCurrentThreadId(X86 *c) {
+     set_eax(c, cur_thread_id());
+@@ -6034,6 +6059,7 @@
+     {"KERNEL32.dll", "PulseEvent", 1, k_PulseEvent},
+     {"KERNEL32.dll", "TryEnterCriticalSection", 1, k_TryEnterCriticalSection},
+     {"KERNEL32.dll", "GetCurrentThread", 0, k_GetCurrentThread},
++    {"KERNEL32.dll", "ConvertThreadToFiber", 1, k_ConvertThreadToFiber},
+     {"KERNEL32.dll", "GetCurrentThreadId", 0, k_GetCurrentThreadId},
+     {"KERNEL32.dll", "GetCurrentProcess", 0, k_GetCurrentProcess},
+     {"KERNEL32.dll", "GetThreadPriority", 1, k_GetThreadPriority},

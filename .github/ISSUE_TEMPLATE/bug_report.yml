@@ -1,0 +1,49 @@
+name: Bug report
+description: Report an installation, launcher or gameplay issue
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please do not include game files, saves or complete logs. Remove usernames, home folders and account details from any excerpt. English and Russian are both welcome.
+  - type: input
+    id: version
+    attributes:
+      label: Recompiler version
+      placeholder: 0.1.0-preview.3
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Mac chip and macOS version
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Installation or update
+        - Launcher, languages or input
+        - Graphics, frame pacing or MetalFX
+        - Audio or video
+        - Gameplay or saves
+        - Other
+  - type: textarea
+    id: steps
+    attributes:
+      label: What happened and what did you expect?
+      description: Include the location, quest, steps to reproduce and whether it happens with the original English files.
+    validations:
+      required: true
+  - type: textarea
+    id: display
+    attributes:
+      label: Display and audio settings
+      description: If relevant, include resolution, refresh rate, VSync, NEW, FG, scaling, shadow filtering and the type of audio output.
+  - type: textarea
+    id: excerpt
+    attributes:
+      label: Short redacted error message
+      render: text

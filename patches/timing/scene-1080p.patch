@@ -1,0 +1,110 @@
+--- a/host/sdl/main.cpp
++++ b/host/sdl/main.cpp
+@@ -190,6 +190,12 @@
+         visible.w = visible.h = 0;
+     const float density =
+         g_window ? SDL_GetWindowPixelDensity(g_window) : SDL_GetDisplayContentScale(display);
++    const char *measure = getenv("FABLE_MEASURE_1080P");
++    if (measure && strcmp(measure, "1") == 0 && density > 0) {
++        const int width = int(std::lround(1920.0 / density));
++        const int height = int(std::lround(1080.0 / density));
++        return {width, height, width, height};
++    }
+     return host_window_size_for(gw, gh, visible.w, visible.h, density > 0 ? density : 1.0);
+ }
+ 
+@@ -2425,6 +2431,15 @@
+         fprintf(stderr, RECOMP_APP_NAME ": SDL_CreateWindow failed: %s\n", SDL_GetError());
+         return 3;
+     }
++    const char *measure = getenv("FABLE_MEASURE_1080P");
++    if (measure && strcmp(measure, "1") == 0) {
++        // On Retina, the display's content scale can be 1 before the SDL window
++        // exists even though its actual pixel density is 2. Re-read it now.
++        const auto actual = window_size_for(g_mode_w, g_mode_h);
++        SDL_SetWindowMinimumSize(g_window, actual.min_w, actual.min_h);
++        SDL_SetWindowSize(g_window, actual.w, actual.h);
++        SDL_SyncWindow(g_window);
++    }
+     note_screen_size();
+     g_surface = gpu::native_surface_for_window(g_window);
+     if (!g_surface) {
+--- a/runtime/call_trace.cpp
++++ b/runtime/call_trace.cpp
+@@ -86,6 +86,7 @@
+ struct TraceState {
+     uint32_t addr;
+     bool simulation;
++    bool measurement_display;
+     uint32_t index; // index into the owning table
+     const RecompModule *module;
+     char label[kLabelCap];
+@@ -339,6 +340,21 @@
+         return;
+     TraceState *st = &g_traces[slot];
+ 
++    ++st->calls;
++    if (st->measurement_display) {
++        // Steam 41dc9109: both CDisplayManager paths receive the original
++        // CCreateDeviceParameters. Set its requested mode before Fable copies
++        // the struct, selects a supported mode and sizes dependent resources.
++        const uint32_t params = read_stack(c->r[R_ESP], 4);
++        if (params && gm_valid(params, 16)) {
++            wr32(params + 4, 1920);
++            wr32(params + 8, 1080);
++            wr32(params + 12, 32);
++        }
++        if (st->next) st->next(c, st->index);
++        else recomp_base_ptrs[st->index](c);
++        return;
++    }
+     if (st->simulation) {
+         const uint32_t package = read_stack(c->r[R_ESP], 4);
+         const int32_t tick = package && gm_valid(package, 4) ? int32_t(rd32(package)) : -1;
+@@ -363,7 +379,6 @@
+     for (uint32_t i = 0; i < kArgs; ++i)
+         args[i] = read_stack(esp, 4 + 4 * i);
+ 
+-    ++st->calls;
+     const bool verbose = st->calls <= g_full_limit;
+ 
+     uint32_t entry_dumps[kMaxDumps] = {};
+@@ -621,7 +636,9 @@
+         return;
+     const char *spec = recomp_env("TRACE_CALLS");
+     const bool pace = strcmp(RECOMP_GAME_ID, "fable-tlc") == 0 && fable_pacing::trace();
+-    if ((!spec || !*spec) && !pace)
++    const char *display = getenv("FABLE_MEASURE_1080P");
++    const bool set_mode = strcmp(RECOMP_GAME_ID, "fable-tlc") == 0 && display && strcmp(display,"1") == 0;
++    if ((!spec || !*spec) && !pace && !set_mode)
+         return;
+     if (!RECOMP_CALL_HOOKS) {
+         fprintf(stderr, "[recomp] RECOMP_TRACE_CALLS ignored: this build has no call hooks "
+@@ -642,6 +659,13 @@
+         // accepted server tick. The original timing calculation reads its rate at 0x01375550.
+         arm(nullptr, 0x00416670, "CMainGameComponent::ProcessEventPackage", nullptr, 0);
+         if (g_trace_count) g_traces[0].simulation = true;
++    }
++    if (set_mode) {
++        for (uint32_t addr : {0x009bf7e0u, 0x009bfb30u}) {
++            const uint32_t slot = g_trace_count;
++            arm(nullptr, addr, "CDisplayManager 1080p measurement", nullptr, 0);
++            if (g_trace_count > slot) g_traces[slot].measurement_display = true;
++        }
+     }
+     if (spec && *spec) parse(spec);
+     if (!g_trace_count)
+--- a/dx/d3d9.cpp
++++ b/dx/d3d9.cpp
+@@ -729,8 +729,10 @@
+     dev->width = result.present.width;
+     dev->height = result.present.height;
+     dev->bpp = 32;
++    // A fullscreen transition synchronously enters the application window procedure.
++    // Publish the initialized device before the application handles WM_SIZE.
++    com_out_ptr(out, view);
+     d3d9_sync_virtual_display(c, dev, dev->hwnd);
+-    com_out_ptr(out, view);
+     com_ret(c, D3D_OK9);
+ }
+ 

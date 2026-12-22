@@ -1,0 +1,30 @@
+--- a/dx/dshow.cpp
++++ b/dx/dshow.cpp
+@@ -4234,6 +4234,7 @@
+         sources().erase(source);
+     }
+     auto pit = movie_plays().find(g->id);
++    const bool needs_stop = pit != movie_plays().end() && pit->second.state != State_Stopped;
+     if (pit != movie_plays().end()) {
+         movie_release_playback(pit->second);
+         movie_plays().erase(pit);
+@@ -4241,9 +4242,17 @@
+     auto it = movie_graphs().find(g->id);
+     if (it == movie_graphs().end())
+         return;
+-    if (it->second.automatic_audio) {
++    if (it->second.renderer_imem) {
+         if (X86 *c = guest_current_context()) {
+-            guest_com_method(c, it->second.renderer_pin, 5, nullptr, 0); // IPin::Disconnect
++            // The Guild widget releases its running graph without calling Stop.
++            // Its next graph reuses the same CTextureRenderer. IPin::Disconnect
++            // refuses a running or paused filter, leaving the old peer attached.
++            if (needs_stop)
++                movie_filters_state(c, g, 4); // IBaseFilter::Stop
++            const uint32_t pin = it->second.renderer_pin;
++            const uint32_t hr = guest_com_method(c, pin, 5, nullptr, 0); // IPin::Disconnect
++            if (hr & 0x80000000u)
++                LOGW("dshow: renderer pin %08x failed Disconnect: %08x", pin, hr);
+             guest_com_method(c, it->second.renderer_imem, 2, nullptr, 0);
+         }
+     }

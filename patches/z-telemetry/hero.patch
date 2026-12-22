@@ -1,0 +1,84 @@
+--- a/runtime/call_trace.cpp
++++ b/runtime/call_trace.cpp
+@@ -86,6 +86,7 @@
+ struct TraceState {
+     uint32_t addr;
+     bool simulation;
++    bool hero_lookup;
+     bool measurement_display;
+     uint32_t index; // index into the owning table
+     const RecompModule *module;
+@@ -333,6 +334,35 @@
+         recomp_trace_calls_flush();
+ }
+ 
++// The const and non-const player accessors both resolve a weak CThing handle.
++// Sample only a live pointer returned by the original guest call. In this Steam
++// image EntityTeleportToHeroPosition -> 004c73d0 returns &physics->position.
++void trace_hero(uint32_t hero) {
++    if (!hero || !gm_valid(hero, 0x64)) return;
++    const uint32_t physics = rd32(hero + 0x60);
++    if (!physics || !gm_valid(physics, 0x18)) return;
++    static thread_local uint64_t next_sample_ns;
++    const uint64_t now = os_monotonic_ns();
++    if (now < next_sample_ns) return;
++    next_sample_ns = now + 250000000;
++    const uint32_t vtable = rd32(physics);
++    const uint32_t angle_fn = vtable && gm_valid(vtable, 0x100) ? rd32(vtable + 0xfc) : 0;
++    // The live GetFacingAngleXY implementations consume the forward axis
++    // of their native physics component, with different offsets for rigid bodies.
++    uint32_t forward = 0;
++    if (angle_fn == 0x00723b30) forward = 0x5c;
++    if (angle_fn == 0x00759a50) forward = 0x74;
++    char direction[96] = "unknown";
++    if (forward && gm_valid(physics, forward + 12)) {
++        snprintf(direction, sizeof direction, "(%.6f,%.6f,%.6f)", rdf32(physics + forward),
++                 rdf32(physics + forward + 4), rdf32(physics + forward + 8));
++    }
++    fprintf(stderr, "[hero] t=%.6f object=%08x uid=%08x%08x physics_vtable=%08x "
++            "position=(%.6f,%.6f,%.6f) forward=%s\n", double(now) * 1e-9, hero,
++            rd32(hero + 0x1c), rd32(hero + 0x18), vtable, rdf32(physics + 0x0c),
++            rdf32(physics + 0x10), rdf32(physics + 0x14), direction);
++}
++
+ // The hook. It must be C linkage: it is stored in the table the generated C
+ // reads.
+ void trace_dispatch(X86 *c, uint32_t slot) {
+@@ -341,6 +371,12 @@
+     TraceState *st = &g_traces[slot];
+ 
+     ++st->calls;
++    if (st->hero_lookup) {
++        if (st->next) st->next(c, st->index);
++        else recomp_base_ptrs[st->index](c);
++        trace_hero(c->r[R_EAX]);
++        return;
++    }
+     if (st->measurement_display) {
+         // Steam 41dc9109: both CDisplayManager paths receive the original
+         // CCreateDeviceParameters. Set its requested mode before Fable copies
+@@ -638,7 +674,9 @@
+     const bool pace = strcmp(RECOMP_GAME_ID, "fable-tlc") == 0 && fable_pacing::trace();
+     const char *display = getenv("FABLE_MEASURE_1080P");
+     const bool set_mode = strcmp(RECOMP_GAME_ID, "fable-tlc") == 0 && display && strcmp(display,"1") == 0;
+-    if ((!spec || !*spec) && !pace && !set_mode)
++    const char *hero = getenv("FABLE_TRACE_HERO");
++    const bool trace_player = strcmp(RECOMP_GAME_ID, "fable-tlc") == 0 && hero && strcmp(hero, "1") == 0;
++    if ((!spec || !*spec) && !pace && !set_mode && !trace_player)
+         return;
+     if (!RECOMP_CALL_HOOKS) {
+         fprintf(stderr, "[recomp] RECOMP_TRACE_CALLS ignored: this build has no call hooks "
+@@ -665,6 +703,13 @@
+             const uint32_t slot = g_trace_count;
+             arm(nullptr, addr, "CDisplayManager 1080p measurement", nullptr, 0);
+             if (g_trace_count > slot) g_traces[slot].measurement_display = true;
++        }
++    }
++    if (trace_player) {
++        for (uint32_t addr : {0x00487dc0u, 0x00487dd0u}) {
++            const uint32_t slot = g_trace_count;
++            arm(nullptr, addr, "Player hero lookup", nullptr, 0);
++            if (g_trace_count > slot) g_traces[slot].hero_lookup = true;
+         }
+     }
+     if (spec && *spec) parse(spec);

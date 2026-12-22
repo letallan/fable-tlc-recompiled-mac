@@ -1,0 +1,207 @@
+--- a/runtime/resources.cpp
++++ b/runtime/resources.cpp
+@@ -9,7 +9,9 @@
+     return false;
+ }
+ 
+-bool identifier(uint32_t p, ResourceName &out, std::string *why, bool wide = true) {
++} // namespace
++
++bool resource_identifier(uint32_t p, ResourceName &out, std::string *why, bool wide) {
+     out = {};
+     if (p <= 0xffff) {
+         out.id = p;
+@@ -36,8 +38,6 @@
+     }
+     return true;
+ }
+-} // namespace
+-
+ namespace {
+ bool resource_image(uint32_t module, uint32_t &base, uint32_t &size, std::string *why) {
+     if (why)
+@@ -57,11 +57,20 @@
+                        uint32_t module) {
+     uint32_t base, size;
+     ResourceName type, name;
+-    if (!resource_image(module, base, size, why) || !identifier(type_id_or_name, type, why) ||
+-        !identifier(name_id_or_name, name, why))
++    if (!resource_image(module, base, size, why) || !resource_identifier(type_id_or_name, type, why) ||
++        !resource_identifier(name_id_or_name, name, why))
+         return 0;
+     return pe_resource_find(base, size, type, name, why);
+ }
++uint32_t resource_find_localized(uint32_t module, const ResourceName &type, const ResourceName &name,
++                                 const std::vector<uint16_t> &languages, bool any, uint32_t &error) {
++    uint32_t base, size;
++    error = 1812;
++    if (!resource_image(module, base, size, nullptr))
++        return 0;
++    return pe_resource_find_localized(base, size, type, name, languages, any, error, nullptr);
++}
++
+ uint32_t resource_data(uint32_t entry, uint32_t *size, std::string *why, uint32_t module) {
+     if (size)
+         *size = 0;
+@@ -78,7 +87,7 @@
+     uint32_t base, size;
+     ResourceName type;
+     if (!resource_image(module, base, size, why) ||
+-        !identifier(type_id_or_name, type, why, wide_type))
++        !resource_identifier(type_id_or_name, type, why, wide_type))
+         return false;
+     return pe_resource_names(base, size, type, names, why);
+ }
+--- a/runtime/resources.h
++++ b/runtime/resources.h
+@@ -11,6 +11,9 @@
+ // first language and return its IMAGE_RESOURCE_DATA_ENTRY address, or zero.
+ uint32_t resource_find(uint32_t type_id_or_name, uint32_t name_id_or_name,
+                        std::string *why = nullptr, uint32_t module = 0);
++bool resource_identifier(uint32_t p, ResourceName &out, std::string *why, bool wide = true);
++uint32_t resource_find_localized(uint32_t module, const ResourceName &type, const ResourceName &name,
++                                 const std::vector<uint16_t> &languages, bool any, uint32_t &error);
+ // Validate a data-entry handle and return its image-backed payload and size.
+ uint32_t resource_data(uint32_t entry, uint32_t *size, std::string *why = nullptr,
+                        uint32_t module = 0);
+--- a/runtime/pe.h
++++ b/runtime/pe.h
+@@ -66,6 +66,9 @@
+ 
+ uint32_t pe_resource_find(uint32_t base, uint32_t size, const ResourceName &type,
+                           const ResourceName &name, std::string *why);
++uint32_t pe_resource_find_localized(uint32_t base, uint32_t size, const ResourceName &type,
++                                    const ResourceName &name, const std::vector<uint16_t> &languages,
++                                    bool any, uint32_t &error, std::string *why);
+ uint32_t pe_resource_data(uint32_t base, uint32_t image_size, uint32_t entry, uint32_t *size,
+                           std::string *why);
+ bool pe_resource_names(uint32_t base, uint32_t size, const ResourceName &type,
+--- a/runtime/pe.cpp
++++ b/runtime/pe.cpp
+@@ -469,18 +469,46 @@
+ 
+ uint32_t pe_resource_find(uint32_t base, uint32_t size, const ResourceName &type,
+                           const ResourceName &name, std::string *why) {
++    uint32_t error;
++    return pe_resource_find_localized(base, size, type, name, {}, true, error, why);
++}
++
++uint32_t pe_resource_find_localized(uint32_t base, uint32_t size, const ResourceName &type,
++                                    const ResourceName &name, const std::vector<uint16_t> &languages,
++                                    bool any, uint32_t &error, std::string *why) {
+     Directory dir(why);
++    error = 1812; // ERROR_RESOURCE_DATA_NOT_FOUND
+     if (!dir.open(base, size))
+         return 0;
+     uint32_t type_dir, name_dir, first, count;
+-    if (!dir.child(0, type, type_dir) || !dir.child(type_dir, name, name_dir) ||
+-        !dir.entries(name_dir, first, count))
++    if (!dir.child(0, type, type_dir)) {
++        error = 1813; // ERROR_RESOURCE_TYPE_NOT_FOUND
+         return 0;
+-    if (!count) {
+-        fail(why, "resource has no language entry");
++    }
++    if (!dir.child(type_dir, name, name_dir)) {
++        error = 1814; // ERROR_RESOURCE_NAME_NOT_FOUND
+         return 0;
+     }
+-    uint32_t data_offset = rd32(first + 4);
++    if (!dir.entries(name_dir, first, count))
++        return 0;
++    uint32_t selected = any && count ? first : 0;
++    for (uint16_t language : languages) {
++        for (uint32_t i = 0; i < count; ++i) {
++            uint32_t slot = first + i * 8;
++            if (rd32(slot) == language) {
++                selected = slot;
++                break;
++            }
++        }
++        if (selected && rd32(selected) == language)
++            break;
++    }
++    if (!selected) {
++        error = 1815; // ERROR_RESOURCE_LANG_NOT_FOUND
++        fail(why, "resource language not found");
++        return 0;
++    }
++    uint32_t data_offset = rd32(selected + 4);
+     if ((data_offset & 0x80000000u) || !dir.relative(data_offset, 16)) {
+         fail(why, "invalid resource language data entry");
+         return 0;
+--- a/runtime/kernel32_wide.cpp
++++ b/runtime/kernel32_wide.cpp
+@@ -1066,6 +1066,38 @@
+     }
+     set_eax(c, entry);
+ }
++void find_resource_ex(X86 *c, bool wide) {
++    uint32_t module;
++    if (!resource_module(arg(c, 0), module)) {
++        set_eax(c, 0);
++        return;
++    }
++    ResourceName type, name;
++    if (!resource_identifier(arg(c, 1), type, nullptr, wide) ||
++        !resource_identifier(arg(c, 2), name, nullptr, wide)) {
++        set_last_error(87); // ERROR_INVALID_PARAMETER
++        set_eax(c, 0);
++        return;
++    }
++    if (!wide) {
++        type.name = ansi_to_utf8(type.name);
++        name.name = ansi_to_utf8(name.name);
++    }
++    uint16_t language = (uint16_t)arg(c, 3);
++    uint16_t primary = language & 0x03ffu;
++    std::vector<uint16_t> preference{language, primary, 0};
++    if (!primary) {
++        uint16_t thread = (uint16_t)g_thread_lcid;
++        preference.insert(preference.end(), {thread, (uint16_t)(thread & 0x03ffu), 0x0409, 0x0009});
++    }
++    uint32_t error;
++    uint32_t found = resource_find_localized(module, type, name, preference, !primary, error);
++    if (!found)
++        set_last_error(error);
++    set_eax(c, found);
++}
++void k_FindResourceExA(X86 *c) { find_resource_ex(c, false); }
++void k_FindResourceExW(X86 *c) { find_resource_ex(c, true); }
+ void k_LoadResource(X86 *c) {
+     uint32_t module;
+     uint32_t data =
+@@ -1148,6 +1180,8 @@
+ 
+ static const ImportShim g_kernel32_wide[] = {
+     {"KERNEL32.dll", "FindResourceW", 3, k_FindResourceW},
++    {"KERNEL32.dll", "FindResourceExA", 4, k_FindResourceExA},
++    {"KERNEL32.dll", "FindResourceExW", 4, k_FindResourceExW},
+     {"KERNEL32.dll", "LoadResource", 2, k_LoadResource},
+     {"KERNEL32.dll", "LockResource", 1, k_LockResource},
+     {"KERNEL32.dll", "SizeofResource", 2, k_SizeofResource},
+--- a/runtime/tests/runtime_tests.cpp
++++ b/runtime/tests/runtime_tests.cpp
+@@ -5889,6 +5889,22 @@
+               "named UTF-16 resources resolve type, name and language");
+         check(call_import(&c, "KERNEL32.dll", "FindResourceW", {0, 7, 10}) == root + 0xd0,
+               "integer resource directory entries resolve");
++        // Put Japanese ahead of English. Selecting a requested LANGID must inspect both.
++        wr16(root + 0xae, 2);
++        wr32(root + 0xb0, 0x411); wr32(root + 0xb4, 0xc0);
++        wr32(root + 0xb8, 0x409); wr32(root + 0xbc, 0xd0);
++        gm_put_str(s + 256, "#10", 8);
++        gm_put_str(s + 272, "#7", 8);
++        check(call_import(&c, "KERNEL32.dll", "FindResourceExA",
++                          {image, s + 256, s + 272, 0x409}) == root + 0xd0 &&
++                  call_import(&c, "KERNEL32.dll", "FindResourceExW", {0, 10, 7, 0x411}) ==
++                      root + 0xc0, "localized A/W lookup selects the requested resource");
++        check(call_import(&c, "KERNEL32.dll", "FindResourceExA", {0, 10, 7, 0x413}) == 0 &&
++                  call_import(&c, "KERNEL32.dll", "GetLastError", {}) == 1815,
++              "an unavailable explicit language reports ERROR_RESOURCE_LANG_NOT_FOUND");
++        wr32(root + 0xb0, 0);
++        check(call_import(&c, "KERNEL32.dll", "FindResourceExW", {0, 10, 7, 0x413}) ==
++                  root + 0xc0, "an explicit language falls back to a neutral resource");
+         g_resource_names.clear();
+         g_resource_stop = false;
+         check(call_import(&c, "KERNEL32.dll", "EnumResourceNamesW",

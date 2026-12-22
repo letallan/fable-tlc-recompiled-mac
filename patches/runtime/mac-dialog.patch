@@ -1,0 +1,51 @@
+--- a/runtime/user32_vcl.cpp
++++ b/runtime/user32_vcl.cpp
+@@ -11,6 +11,7 @@
+ #include <vector>
+ #include <cstring>
+ 
++bool (*recomp_game_dialog)(X86 *) = nullptr;
+ void sched_checkpoint();
+ namespace user32 {
+ namespace {
+@@ -291,6 +292,16 @@
+ }
+ void zero(X86 *c) {
+     set_eax(c, 0);
++}
++void next_ansi(X86 *c) {
++    // The guest ANSI code page is Windows-1252.
++    uint32_t pointer = arg(c, 0);
++    set_eax(c, pointer + (gm_valid(pointer, 1) && pointer && rd8(pointer) != 0));
++}
++void dialog_box_a(X86 *c) {
++    if (recomp_game_dialog && recomp_game_dialog(c))
++        return;
++    imports_unsupported(c);
+ }
+ void set_timer(X86 *c) {
+     uint32_t hwnd = arg(c, 0), id = arg(c, 1), interval = std::clamp(arg(c, 2), 10u, 0x7fffffffu);
+@@ -1714,7 +1725,9 @@
+     // LHLogR imports the classic dialog API. The runtime has no modal dialog
+     // implementation, so these stop by name with their known stdcall arity
+     // rather than drifting the guest stack through an unknown-count stub.
+-    U("DialogBoxParamA", 5, imports_unsupported),
++    U("CharNextA", 1, next_ansi),
++    U("DialogBoxIndirectParamA", 5, dialog_box_a),
++    U("DialogBoxParamA", 5, dialog_box_a),
+     U("EndDialog", 2, imports_unsupported),
+     U("IsDlgButtonChecked", 2, imports_unsupported),
+     U("CheckDlgButton", 3, imports_unsupported),
+--- a/host/CMakeLists.txt
++++ b/host/CMakeLists.txt
+@@ -250,6 +250,10 @@
+     LIBS ${RECOMP_CORE_LIBS}
+     FRAMEWORKS ${FW_METAL})
+   recomp_link_sdl(recomp_app)
++  if(APPLE AND NOT IOS AND EXISTS "${RECOMP_GAME_DIR}/native/dialog_macos.mm")
++    target_sources(recomp_app PRIVATE "${RECOMP_GAME_DIR}/native/dialog_macos.mm")
++    target_link_libraries(recomp_app PRIVATE "-framework AppKit")
++  endif()
+   set_target_properties(recomp_app PROPERTIES OUTPUT_NAME ${RECOMP_APP_NAME})
+   if(APPLE AND NOT IOS)
+     add_executable(configure_launcher ${HOST}/configure_launcher.cpp ${HOST}/controls/json.cpp)

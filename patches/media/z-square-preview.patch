@@ -1,0 +1,120 @@
+--- a/dx/dshow.cpp
++++ b/dx/dshow.cpp
+@@ -1568,7 +1568,10 @@
+         memcpy(t.subtype, probe.guid, 16);
+         t.has_major = t.is_video = true;
+         t.width = width;
+-        t.height = height;
++        // Heal Life and Physique are 256x255. Fable reuses one texture across
++        // all 25 previews and copies the allocated height (00a3b6bc, 00a3b785).
++        // Always negotiate the square texture, even if a short clip comes first.
++        t.height = width == 256 && height == 255 ? 256 : height;
+         t.bits = probe.bits;
+         write_media_type(mt, t);
+         uint32_t hr = guest_com_method(c, guest_pin, 11, &mt, 1); // IPin::QueryAccept
+@@ -1841,7 +1844,9 @@
+         return;
+     }
+     const uint32_t bpp = (info.video_bits + 7) / 8;
+-    const uint32_t bytes = info.video_w * info.video_h * bpp;
++    // Keep video_h equal to the decoder's actual height for validation above.
++    const bool pad_top = info.video_w == 256 && info.video_h == 255;
++    const uint32_t bytes = info.video_w * (info.video_h + pad_top) * bpp;
+     uint32_t data = heap_alloc(bytes, false, 8);
+     if (!data) {
+         log_once("dshow.movie.frame_mem", "dshow: no guest memory for a movie frame");
+@@ -1872,6 +1877,11 @@
+                 dst[x * 2 + 1] = (uint8_t)(v >> 8);
+             }
+         }
++    }
++    if (pad_top) {
++        const uint32_t row = info.video_w * bpp;
++        // A bottom-up RGB DIB ends with the top row. Extend that edge by one.
++        memcpy(gm_ptr(data + bytes - row), gm_ptr(data + bytes - 2 * row), row);
+     }
+     ComObj *sample = com_new(K_MEDIASAMPLE);
+     if (!sample) {
+--- a/dx/tests/dx_tests.cpp
++++ b/dx/tests/dx_tests.cpp
+@@ -3720,6 +3720,7 @@
+ static uint32_t g_fake_accept_calls;
+ static uint16_t g_fake_accept_bits;
+ static uint32_t g_fake_accept_w, g_fake_accept_h;
++static bool g_fake_check_top_row;
+ static bool g_fake_receive_connection;
+ static uint32_t g_fake_imem;
+ static uint32_t g_fake_receive_calls;
+@@ -3789,6 +3790,10 @@
+     g_fake_frame_pixels.push_back(ptr ? rd8(ptr) : 0);
+     {
+         const uint32_t size = call_method(sample, 11);
++        if (g_fake_accept_w == 256 && g_fake_accept_h == 256 && size == 256 * 256 * 3 &&
++            g_fake_check_top_row) {
++            CHECK_EQ(memcmp(g_mem + ptr + size - 768, g_mem + ptr + size - 1536, 768), 0);
++        }
+         g_fake_frame_last_row.push_back(ptr && size >= 12 ? rd8(ptr + size - 12)
+                                                           : 0); // 4x4 BGR24: last row at size-12
+     }
+@@ -3996,3 +4001,10 @@
++static void fake_preview_disconnect(X86 *c) {
++    CHECK(g_fake_receive_connection);
++    CHECK_EQ(g_fake_stop_calls, 1u);
++    g_fake_receive_connection = false;
++    set_eax(c, 0);
++}
++
+ static void fake_filter_find_input(X86 *c) {
+     const uint32_t name = arg(c, 1);
+     CHECK_EQ(rd16(name), 'I');
+@@ -4092,6 +4104,8 @@
+         // Drive the same AddFilter, RenderFile, Run, sample callback and Stop
+         // sequence as the Fable texture renderer in the shipping executable.
+         g_fake_input_pin = ipin;
++        wr32(ipin_vt + 5 * 4, imports_alloc_trampoline("TEST", "DisconnectTextureInput",
++                                                       fake_preview_disconnect, 1));
+         wr32(filter_vt + 11 * 4, imports_alloc_trampoline("TEST", "FindTextureInput",
+                                                          fake_filter_find_input, 3));
+         g_queue_enabled = true;
+@@ -4103,7 +4117,9 @@
+         CHECK_EQ(call_method(graph, 13, {wpath, 0}), S_OK_);
+         CHECK(g_fake_receive_connection);
+         CHECK_EQ(g_fake_accept_w, uint32_t(reference.width()));
+-        CHECK_EQ(g_fake_accept_h, uint32_t(reference.height()));
++        const bool pad = reference.width() == 256 && reference.height() == 255;
++        g_fake_check_top_row = pad;
++        CHECK_EQ(g_fake_accept_h, uint32_t(reference.height()) + pad);
+         CHECK_EQ(g_fake_accept_bits, 24u);
+         memcpy(g_mem + iid, iid_imediacon, 16);
+         CHECK_EQ(call_method(graph, 0, {iid, ppv}), S_OK_);
+@@ -4118,7 +4134,7 @@
+         }
+         CHECK(g_fake_receive_calls >= 5);
+         for (uint32_t size : g_fake_frame_sizes)
+-            CHECK_EQ(size, uint32_t(reference.width() * reference.height() * 3));
++            CHECK_EQ(size, uint32_t(reference.width() * (reference.height() + pad) * 3));
+         for (uint8_t first : g_fake_frame_pixels) {
+             mf::VideoFrame expected;
+             CHECK(reference.next_video(&expected));
+@@ -4134,10 +4150,19 @@
+             CHECK_EQ(g_plays[0].channels, reference.audio_channels());
+             CHECK(g_plays[0].bytes > 0);
+         }
+-        CHECK_EQ(call_method(control, 9), S_OK_);
+-        CHECK_EQ(g_fake_stop_calls, 1u);
++        // The test drives imports with its private g_cpu. The graph destructor
++        // calls the guest via the loader context, which lacks a stack in tests.
++        // Give that callback its own stack space below call_method's frame.
++        *guest_current_context() = g_cpu;
++        guest_current_context()->r[R_ESP] -= 0x1000;
++        // The Guild preview releases a running graph. Full-screen playback
++        // calls Stop explicitly. Either way the pin must be disconnected once.
++        if (reference.has_audio())
++            CHECK_EQ(call_method(control, 9), S_OK_);
+         call_method(control, 2);
+         call_method(graph, 2);
++        CHECK_EQ(g_fake_stop_calls, 1u);
++        CHECK(!g_fake_receive_connection);
+         printf("RenderFile %s: %u RGB24 samples, %ux%u, %zu audio starts\n",
+                filename.c_str(), g_fake_receive_calls, g_fake_accept_w, g_fake_accept_h,
+                g_plays.size());

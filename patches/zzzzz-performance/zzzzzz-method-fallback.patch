@@ -1,0 +1,22 @@
+--- a/runtime/x86.h
++++ b/runtime/x86.h
+@@ -1259,7 +1259,8 @@
+                                        uint32_t slot, uint32_t pop, void (*fn)(X86 *)) {
+ #ifndef RECOMP_CHECK_CALL_FACTS
+     RecompHostSlot *s = &recomp_host_slots[slot];
+-    if (!RECOMP_UNLIKELY(target != s->tramp)) {
++    if (target - GUEST_SHIM_BASE < GUEST_SHIM_END - GUEST_SHIM_BASE &&
++        !RECOMP_UNLIKELY(target != s->tramp)) {
+         recomp_execution_checkpoint_charge(c, RECOMP_IMPORT_CHECKPOINT_COST);
+         ++*s->calls;
+         ++recomp_import_calls;
+@@ -1272,7 +1273,8 @@
+ #else
+     (void)ret, (void)slot, (void)pop, (void)fn;
+ #endif
+-    recomp_icall_host(c, target, site);
++    // The observed slot is a hint. An override may point to guest code.
++    recomp_icall(c, target, site);
+ }
+
+ RECOMP_HOT_INLINE void recomp_icall_guest(X86 *c, uint32_t target, uint32_t site) {

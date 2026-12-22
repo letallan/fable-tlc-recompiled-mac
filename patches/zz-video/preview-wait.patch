@@ -1,0 +1,94 @@
+--- a/runtime/win32.h
++++ b/runtime/win32.h
+@@ -36,6 +36,9 @@
+ const std::string &win32_game_dir();
+ struct OsChildProcess;
+ void win32_set_process_launcher(OsChildProcess *(*launch)(const char *exe, const char *args));
++// Step the guest's DirectShow renderer on its own thread during an event wait.
++// Returns 0 to poll after delivery or UINT32_MAX when no frame is scheduled.
++void win32_set_movie_wait_pump(uint32_t (*pump)(X86 *c, uint32_t event));
+ // Guest spelling shared by shell folder APIs; creation uses the write overlay.
+ std::string shell_folder_guest_path(uint32_t csidl, bool create);
+
+--- a/runtime/kernel32.cpp
++++ b/runtime/kernel32.cpp
+@@ -245,6 +245,12 @@
+
+ } // namespace
+
++static uint32_t (*g_movie_wait_pump)(X86 *, uint32_t) = nullptr;
++
++void win32_set_movie_wait_pump(uint32_t (*pump)(X86 *, uint32_t)) {
++    g_movie_wait_pump = pump;
++}
++
+ void win32_set_process_launcher(OsChildProcess *(*launch)(const char *, const char *)) {
+     g_process_launcher = launch;
+ }
+@@ -2315,6 +2321,23 @@
+
+ void k_WaitForSingleObjectEx(X86 *c) {
+     uint32_t h = arg(c, 0);
++    // Fable TLC (Steam): the XP screen at 0054811d waits for the event
++    // signalled by the guest CTextureRenderer at 00a3b8ef. Our graph runs on
++    // this same thread. Sleeping for the whole 100 ms starves that producer.
++    // Keep the original deadline, APCs, auto-reset and actual wait result.
++    if (g_movie_wait_pump && arg(c, 1) == 100 && arg(c, 2) &&
++        rd32(c->r[R_ESP]) == 0x00548123) {
++        const uint64_t deadline = os_monotonic_ns() + 100000000ull;
++        uint32_t result = sched_wait_objects_ex(c, &h, 1, false, 0, true);
++        while (result == 0x102 && os_monotonic_ns() < deadline) {
++            uint32_t delay = g_movie_wait_pump(c, h);
++            uint64_t now = os_monotonic_ns();
++            uint32_t left = now >= deadline ? 0u : (uint32_t)((deadline - now + 999999) / 1000000);
++            result = sched_wait_objects_ex(c, &h, 1, false, delay < left ? delay : left, true);
++        }
++        set_eax(c, result);
++        return;
++    }
+     set_eax(c, sched_wait_objects_ex(c, &h, 1, false, arg(c, 1), arg(c, 2) != 0));
+ }
+
+--- a/dx/dshow.cpp
++++ b/dx/dshow.cpp
+@@ -2038,6 +2038,32 @@
+     }
+ }
+
++// Only service the graph owned by Fable's active skill preview. The event
++// lives at player+7c, next to the texture updated in DoRenderSample. Look
++// it up after each scheduler yield, never retain a guest object over a wait.
++uint32_t preview_wait_step(X86 *c, uint32_t event) {
++    constexpr uint32_t player_slot = 0x013b8abc;
++    if (!gm_valid(player_slot, 4))
++        return UINT32_MAX;
++    uint32_t player = rd32(player_slot);
++    if (!player || !gm_valid(player, 0x80) || rd32(player + 0x7c) != event)
++        return UINT32_MAX;
++    ComObj *g = com_this(rd32(player), IF_GRAPH);
++    if (!g || !g->alive)
++        return UINT32_MAX;
++    MoviePlay *p = movie_play_of(g);
++    if (!p || !p->opened || p->state != State_Running || p->ended_posted)
++        return UINT32_MAX;
++    const auto frames = p->video_frames;
++    movie_advance(c, g);
++    if (p->video_frames != frames)
++        return 0;
++    if (!p->have_next)
++        return UINT32_MAX;
++    const double seconds = p->next.pts - (p->position + now_seconds() - p->clock0);
++    return seconds >= 0.1 ? 100u : seconds > 0 ? (uint32_t)(1000 * seconds) + 1u : 1u;
++}
++
+ void movie_pump(X86 *c) {
+     for (auto &kv : movie_plays()) {
+         ComObj *g = com_get(kv.first);
+@@ -4319,6 +4345,7 @@
+         return;
+     done = true;
+
++    win32_set_movie_wait_pump(preview_wait_step);
+     com_define(IF_MMSTREAM, "AMSTREAM.dll", "IAMMultiMediaStream", g_mmstream,
+                std::size(g_mmstream));
+     com_define(IF_MEDIASTREAM, "AMSTREAM.dll", "IMediaStream", g_mediastream,

@@ -1,0 +1,147 @@
+--- a/runtime/tests/runtime_tests.cpp
++++ b/runtime/tests/runtime_tests.cpp
+@@ -1388,6 +1388,27 @@
+     uint32_t size = call_import(c, "KERNEL32.dll", "GetFileSize", {h, 0});
+     check(size == (uint32_t)st.size, "GetFileSize reports %u, host file is %lld", size,
+           (long long)st.size);
++
++    const uint32_t result = scratch_block(8);
++    wr32(result + 4, 0x12345678);
++    check(call_import(c, "KERNEL32.dll", "GetFileSizeEx", {h, result}) == 1 &&
++              rd32(result) == uint32_t(st.size) &&
++              rd32(result + 4) == uint32_t(uint64_t(st.size) >> 32),
++          "GetFileSizeEx writes both halves of LARGE_INTEGER");
++    wr32(result, 0x12345678);
++    check(!call_import(c, "KERNEL32.dll", "GetFileSizeEx", {0xffffffffu, result}) &&
++              call_import(c, "KERNEL32.dll", "GetLastError", {}) == 6 &&
++              rd32(result) == 0x12345678,
++          "GetFileSizeEx preserves the output on an invalid handle");
++    check(!call_import(c, "KERNEL32.dll", "GetFileSizeEx", {h, GUEST_SIZE - 4}) &&
++              call_import(c, "KERNEL32.dll", "GetLastError", {}) == 87,
++          "GetFileSizeEx rejects a truncated output");
++    check(!call_import(c, "KERNEL32.dll", "DeviceIoControl", {h, 0, 0, 0, 0, 0, result, 0}) &&
++              call_import(c, "KERNEL32.dll", "GetLastError", {}) == 1 && rd32(result) == 0,
++          "A regular file has no device controls");
++    check(!call_import(c, "KERNEL32.dll", "DeviceIoControl", {0, 0, 0, 0, 0, 0, result, 0}) &&
++              call_import(c, "KERNEL32.dll", "GetLastError", {}) == 6,
++          "DeviceIoControl validates the handle");
+
+     uint32_t timestamps = scratch_block(24);
+     uint64_t expected_write = ((uint64_t)st.mtime + 11644473600ull) * 10000000ull;
+@@ -4293,6 +4314,80 @@
+
+ // Every import in the PE must have a trampoline, and the stack discipline must
+ // hold for a zero-argument and a multi-argument shim.
++static void test_wide_imports_and_rects(X86 *c) {
++    section("wide strings, signed rectangles and input services");
++    uint32_t a = scratch_block(64), b = scratch_block(64), d = scratch_block(64);
++    gm_put_wstr(a, "Abc", 32);
++    gm_put_wstr(b, "aBC", 32);
++    check(call_import(c, "KERNEL32.dll", "lstrcmpiW", {a, b}) == 0, "lstrcmpiW folds ASCII");
++    wr16(b + 4, 'D');
++    check(int32_t(call_import(c, "KERNEL32.dll", "lstrcmpiW", {a, b})) < 0 &&
++              int32_t(call_import(c, "KERNEL32.dll", "lstrcmpiW", {b, a})) > 0,
++          "lstrcmpiW orders unequal strings");
++    wr16(a, 0x401);
++    wr16(a + 2, 0x416);
++    wr16(b, 0x451);
++    wr16(b + 2, 0x436);
++    wr16(b + 4, 'C');
++    check(!call_import(c, "KERNEL32.dll", "lstrcmpiW", {a, b}), "lstrcmpiW folds Cyrillic Yo");
++    wr16(d + 6, 0xdef0);
++    check(call_import(c, "KERNEL32.dll", "lstrcpynW", {d, a, 3}) == d &&
++              rd16(d) == 0x401 && rd16(d + 2) == 0x416 && !rd16(d + 4) && rd16(d + 6) == 0xdef0,
++          "lstrcpynW terminates a truncated string without writing past its capacity");
++    check(call_import(c, "KERNEL32.dll", "lstrcpynW", {d, a, 1}) == d &&
++              !rd16(d) && rd16(d + 2) == 0x416,
++          "lstrcpynW capacity one writes only the terminator");
++    check(call_import(c, "KERNEL32.dll", "lstrcpyW", {d, a}) == d &&
++              gm_wstr(d) == gm_wstr(a) && !rd16(d + 6),
++          "lstrcpyW copies a terminated UTF-16 string");
++    check(!call_import(c, "KERNEL32.dll", "lstrcpyW", {GUEST_SIZE - 2, a}),
++          "lstrcpyW rejects a short destination at the guest limit");
++    uint32_t va = scratch_block(8);
++    wr32(va, a);
++    wr32(va + 4, 42);
++    gm_put_wstr(b, "%s %u", 32);
++    check(call_import(c, "USER32.dll", "wvsprintfW", {d, b, va}) == 6 &&
++              gm_wstr(d) == gm_wstr(a) + " 42",
++          "wvsprintfW reads the guest argument list and counts UTF-16 units");
++    check(call_import(c, "KERNEL32.dll", "GetSystemDefaultLangID", {}) ==
++              call_import(c, "KERNEL32.dll", "GetSystemDefaultUILanguage", {}),
++          "Guest system language matches the default UI language");
++    check(call_import(c, "USER32.dll", "GetCaretBlinkTime", {}) == 500, "Caret timing in ms");
++    wr32(d, -2u);
++    wr32(d + 4, -1u);
++    wr32(d + 8, 6);
++    wr32(d + 12, 4);
++    check(call_import(c, "USER32.dll", "PtInRect", {d, -2u, -1u}) &&
++              !call_import(c, "USER32.dll", "PtInRect", {d, 6, 3}) &&
++              !call_import(c, "USER32.dll", "PtInRect", {d, 5, 4}) &&
++              !call_import(c, "USER32.dll", "PtInRect", {d, -3u, 3}),
++          "PtInRect takes a signed POINT by value with exclusive right and bottom");
++    check(call_import(c, "USER32.dll", "OffsetRect", {d, 11, -7u}) &&
++              rd32(d) == 9 && rd32(d + 4) == -8u && rd32(d + 8) == 17 && rd32(d + 12) == -3u,
++          "OffsetRect translates both corners");
++    check(!call_import(c, "USER32.dll", "OffsetRect", {0, 1, 1}) &&
++              !call_import(c, "USER32.dll", "PtInRect", {GUEST_SIZE - 12, 1, 1}),
++          "Rectangle functions reject absent or incomplete rectangles");
++    check(!call_import(c, "IMM32.dll", "ImmGetContext", {0}) &&
++              !call_import(c, "IMM32.dll", "ImmGetIMEFileNameA", {0, d, 64}) &&
++              !call_import(c, "IMM32.dll", "ImmGetDefaultIMEWnd", {0}) &&
++              !call_import(c, "IMM32.dll", "ImmIsIME", {0}),
++          "No IME window or file for an inactive input method");
++    check(!call_import(c, "IMM32.dll", "ImmNotifyIME", {0, 0, 0, 0}) &&
++              !call_import(c, "IMM32.dll", "ImmGetConversionStatus", {0, a, b}) &&
++              !call_import(c, "IMM32.dll", "ImmSetConversionStatus", {0, 0, 0}) &&
++              !call_import(c, "IMM32.dll", "ImmSimulateHotKey", {0, 0}) &&
++              call_import(c, "IMM32.dll", "ImmGetVirtualKey", {0}) == 0xe5,
++          "No IME conversion state or pending virtual key");
++    check(!call_import(c, "IMM32.dll", "ImmGetCandidateListW", {0, 0, d, 64}) &&
++              call_import(c, "IMM32.dll", "ImmGetCompositionStringW", {0, 8, d, 64}) ==
++                  0xffffffffu && rd32(d) == 9,
++          "An absent IME has no candidates or composition data and leaves output untouched");
++    check(call_import(c, "WINMM.dll", "waveOutMessage", {0, 0, 0, 0}) == 5,
++          "An absent wave device has no valid message handle");
++    call_import(c, "ole32.dll", "CoFreeUnusedLibraries", {});
++}
++
+ static void test_import_coverage(X86 *c) {
+     section("import coverage");
+     // The application upgrades the loader's unsupported IAT entries by
+@@ -6633,6 +6728,27 @@
+     check(call_import(&c, "USER32.dll", "SetPropW", {hwnd, s + 0x400, 0x1234}) == 1 &&
+               call_import(&c, "USER32.dll", "GetPropW", {hwnd, s + 0x400}) == 0x1234,
+           "window properties");
++    gm_put_str(s + 0x600, "prop", 8);
++    check(call_import(&c, "USER32.dll", "GetPropA", {hwnd, s + 0x600}) == 0x1234 &&
++              call_import(&c, "USER32.dll", "SetPropA", {hwnd, s + 0x600, 0x2233}) &&
++              call_import(&c, "USER32.dll", "GetPropW", {hwnd, s + 0x400}) == 0x2233 &&
++              call_import(&c, "USER32.dll", "RemovePropA", {hwnd, s + 0x600}) == 0x2233 &&
++              !call_import(&c, "USER32.dll", "GetPropW", {hwnd, s + 0x400}),
++          "A/W window properties share a named entry");
++    check(call_import(&c, "USER32.dll", "SetPropA", {hwnd, 19, 0xabcd}) &&
++              call_import(&c, "USER32.dll", "GetPropW", {hwnd, 19}) == 0xabcd &&
++              call_import(&c, "USER32.dll", "RemovePropA", {hwnd, 19}) == 0xabcd,
++          "Window property atoms are passed by value");
++    check(call_import(&c, "USER32.dll", "CallWindowProcA", {defproc, hwnd, 0xe, 0, 0}) == 7,
++          "CallWindowProcA forwards WM_GETTEXTLENGTH to a guest procedure");
++    check(!call_import(&c, "USER32.dll", "PostThreadMessageW", {0, 0x8034, 4, 5}) &&
++              call_import(&c, "KERNEL32.dll", "GetLastError", {}) == 1444,
++          "PostThreadMessageW rejects an invalid thread");
++    const uint32_t tid = call_import(&c, "KERNEL32.dll", "GetCurrentThreadId", {});
++    check(call_import(&c, "USER32.dll", "PostThreadMessageW", {tid, 0x8034, 4, 5}) &&
++              call_import(&c, "USER32.dll", "PeekMessageW", {s + 0x500, 0, 0x8034, 0x8034, 1}) &&
++              rd32(s + 0x500) == 0 && rd32(s + 0x508) == 4 && rd32(s + 0x50c) == 5,
++          "PostThreadMessageW reaches the thread queue with both parameters");
+     host_set_time_source_pinned(100, 20);
+     check(call_import(&c, "USER32.dll", "SetTimer", {hwnd, 7, 10, 0}) == 7, "SetTimer");
+     host_pinned_clock_advance();
+@@ -8136,6 +8252,7 @@
+     test_intrinsics(c);
+     test_undeliverable_calls(c);
+     test_registry(c);
++    test_wide_imports_and_rects(c);
+     test_import_coverage(c);
+     test_queued_input_wakes_a_blocked_wait(c);
+     // Last: it retires the main thread.

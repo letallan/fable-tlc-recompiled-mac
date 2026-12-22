@@ -1,0 +1,74 @@
+--- a/graphics/d3d8-wgpu/src/backend/native_present.rs
++++ b/graphics/d3d8-wgpu/src/backend/native_present.rs
+@@ -2,6 +2,21 @@
+ use recomp_gpu::PhysicalLoss;
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicU32, Ordering};
++
++/// A surface present takes an exclusive SnatchLock. Never borrow two
++/// as_hal() guards at once, or enter as_hal_mut() with a guard held.
++/// A queued writer can block even a *recursive* read on this thread.
++/// Retain the native texture while briefly borrowing exactly one guard.
++#[cfg(target_os = "macos")]
++pub(crate) fn retain_metal_texture(
++    texture: &wgpu::Texture,
++) -> Option<objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>>> {
++    use objc2::Message;
++    // SAFETY: this returns None on non-Metal devices. The foreign reference
++    // supplements the wgpu ownership and never destroys or mutates it.
++    let guard = unsafe { texture.as_hal::<wgpu::hal::api::Metal>()? };
++    Some(guard.raw_handle().retain())
++}
+
+ pub(crate) struct NativeSlot {
+     pub texture: wgpu::Texture,
+--- a/graphics/d3d8-wgpu/src/d3d9/present.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/present.rs
+@@ -87,18 +87,18 @@
+                 // SAFETY: handles are borrowed only during raw command recording.
+                 // All resources use this device. wgpu closes and submits the encoder.
+                 unsafe {
+-                    let source = current.as_hal::<Metal>()?;
+-                    let previous = prior.color.as_hal::<Metal>()?;
+-                    let z = depth.as_hal::<Metal>()?;
+-                    let result = target.as_hal::<Metal>()?;
++                    let source = crate::backend::native_present::retain_metal_texture(current)?;
++                    let previous = crate::backend::native_present::retain_metal_texture(&prior.color)?;
++                    let z = crate::backend::native_present::retain_metal_texture(&depth)?;
++                    let result = crate::backend::native_present::retain_metal_texture(target)?;
+                     raw.as_hal_mut::<Metal, _, _>(|hal| {
+                         let cmd = hal?.raw_command_buffer()?;
+                         Some(encode(
+                             cmd as *const _ as *const c_void,
+-                            source.raw_handle() as *const _ as *const c_void,
+-                            previous.raw_handle() as *const _ as *const c_void,
+-                            z.raw_handle() as *const _ as *const c_void,
+-                            result.raw_handle() as *const _ as *const c_void,
++                            objc2::rc::Retained::as_ptr(&source).cast::<c_void>(),
++                            objc2::rc::Retained::as_ptr(&previous).cast::<c_void>(),
++                            objc2::rc::Retained::as_ptr(&z).cast::<c_void>(),
++                            objc2::rc::Retained::as_ptr(&result).cast::<c_void>(),
+                             pose.camera.as_ptr(), prior.camera.as_ptr(), seconds, u32::from(prime),
+                         ))
+                     })
+--- a/graphics/d3d8-wgpu/src/host_gpu/render.rs
++++ b/graphics/d3d8-wgpu/src/host_gpu/render.rs
+@@ -877,14 +877,14 @@
+         // SAFETY: handles belong to the same Metal device and are used only
+         // within this encoder callback. wgpu closes and submits the command.
+         let success = unsafe {
+-            let input = source.as_hal::<Metal>()?;
+-            let result = output.as_hal::<Metal>()?;
++            let input = crate::backend::native_present::retain_metal_texture(source)?;
++            let result = crate::backend::native_present::retain_metal_texture(output)?;
+             encoder.as_hal_mut::<Metal, _, _>(|hal| {
+                 let cmd = hal?.raw_command_buffer()?;
+                 Some(encode(
+                     cmd as *const _ as *const c_void,
+-                    input.raw_handle() as *const _ as *const c_void,
+-                    result.raw_handle() as *const _ as *const c_void,
++                    objc2::rc::Retained::as_ptr(&input).cast::<c_void>(),
++                    objc2::rc::Retained::as_ptr(&result).cast::<c_void>(),
+                 ))
+             })?
+         };

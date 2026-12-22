@@ -1,0 +1,61 @@
+--- a/graphics/d3d8-wgpu/src/d3d9/draw/geometry.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw/geometry.rs
+@@ -124,7 +124,7 @@
+ }
+
+ pub(super) enum GeometryData {
+-    Buffer(wgpu::Buffer),
++    Buffer(Arc<wgpu::Buffer>),
+     Stream(Arc<Vec<u8>>),
+     Upload,
+ }
+@@ -180,7 +180,7 @@
+
+ pub(super) struct CachedGeometry {
+     pub(super) bytes: Weak<Vec<u8>>,
+-    pub(super) buffer: wgpu::Buffer,
++    pub(super) buffer: Arc<wgpu::Buffer>,
+ }
+
+ pub(super) struct CachedIndexBounds {
+@@ -729,7 +729,7 @@
+     ) -> Result<GeometryData, RenderError> {
+         let key = Arc::as_ptr(bytes) as usize;
+         if let Some(cached) = self.geometry.get(&key) {
+-            return Ok(GeometryData::Buffer(cached.buffer.clone()));
++            return Ok(GeometryData::Buffer(Arc::clone(&cached.buffer)));
+         }
+         if Arc::strong_count(bytes) == 1 {
+             return Ok(GeometryData::Stream(Arc::clone(bytes)));
+@@ -757,10 +757,10 @@
+         &mut self,
+         gpu: &D3d9Gpu,
+         bytes: &Arc<Vec<u8>>,
+-    ) -> Result<wgpu::Buffer, RenderError> {
++    ) -> Result<Arc<wgpu::Buffer>, RenderError> {
+         let key = Arc::as_ptr(bytes) as usize;
+         if let Some(cached) = self.geometry.get(&key) {
+-            return Ok(cached.buffer.clone());
++            return Ok(Arc::clone(&cached.buffer));
+         }
+         if bytes.len() as u64 > gpu.limits().max_buffer_size {
+             return Err(RenderError::out_of_memory(
+@@ -792,6 +792,9 @@
+         if trace_compilation() {
+             self.geometry_upload_bytes += bytes.len() as u64;
+         }
++        // Share the entire wgpu handle. It owns more than just the GPU allocation.
++        // A batch can outlive a cache eviction or a new upload to the same D3D buffer.
++        let buffer = Arc::new(buffer);
+         self.geometry_bytes += buffer.size();
+         stats::record(|s| {
+             s.geometry_buffer_creates += 1;
+@@ -801,7 +804,7 @@
+             key,
+             CachedGeometry {
+                 bytes: Arc::downgrade(bytes),
+-                buffer: buffer.clone(),
++                buffer: Arc::clone(&buffer),
+             },
+         );
+         Ok(buffer)

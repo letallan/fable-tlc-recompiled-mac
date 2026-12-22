@@ -1,0 +1,57 @@
+--- a/runtime/kernel32.cpp
++++ b/runtime/kernel32.cpp
+@@ -2321,13 +2321,14 @@
+
+ void k_WaitForSingleObjectEx(X86 *c) {
+     uint32_t h = arg(c, 0);
+-    // Fable TLC (Steam): the XP screen at 0054811d waits for the event
+-    // signalled by the guest CTextureRenderer at 00a3b8ef. Our graph runs on
+-    // this same thread. Sleeping for the whole 100 ms starves that producer.
+-    // Keep the original deadline, APCs, auto-reset and actual wait result.
+-    if (g_movie_wait_pump && arg(c, 1) == 100 && arg(c, 2) &&
+-        rd32(c->r[R_ESP]) == 0x00548123) {
+-        const uint64_t deadline = os_monotonic_ns() + 100000000ull;
++    // Fable TLC (Steam): both the XP screen and full-screen playback
++    // wait for the guest CTextureRenderer event set at 00a3b8ef. Its producer
++    // runs on this thread. Keep the two original deadlines and real results.
++    const uint32_t timeout = arg(c, 1);
++    const uint32_t caller = rd32(c->r[R_ESP]);
++    if (g_movie_wait_pump && arg(c, 2) &&
++        ((caller == 0x00548123 && timeout == 100) || (caller == 0x00628aac && timeout == 33))) {
++        const uint64_t deadline = os_monotonic_ns() + timeout * 1000000ull;
+         uint32_t result = sched_wait_objects_ex(c, &h, 1, false, 0, true);
+         while (result == 0x102 && os_monotonic_ns() < deadline) {
+             uint32_t delay = g_movie_wait_pump(c, h);
+--- a/dx/dshow.cpp
++++ b/dx/dshow.cpp
+@@ -2038,14 +2038,15 @@
+     }
+ }
+
+-// Only service the graph owned by Fable's active skill preview. The event
+-// lives at player+7c, next to the texture updated in DoRenderSample. Look
+-// it up after each scheduler yield, never retain a guest object over a wait.
+-uint32_t preview_wait_step(X86 *c, uint32_t event) {
++// Fable's full-screen player lives in ESI (00628a9e). The XP menu uses
++// the global player. Revalidate the handle and graph after every scheduler
++// yield. No guest object survives a wait in this function.
++uint32_t movie_wait_step(X86 *c, uint32_t event) {
+     constexpr uint32_t player_slot = 0x013b8abc;
+-    if (!gm_valid(player_slot, 4))
++    const bool fullscreen = rd32(c->r[R_ESP]) == 0x00628aac;
++    if (!fullscreen && !gm_valid(player_slot, 4))
+         return UINT32_MAX;
+-    uint32_t player = rd32(player_slot);
++    uint32_t player = fullscreen ? c->r[R_ESI] : rd32(player_slot);
+     if (!player || !gm_valid(player, 0x80) || rd32(player + 0x7c) != event)
+         return UINT32_MAX;
+     ComObj *g = com_this(rd32(player), IF_GRAPH);
+@@ -4345,7 +4346,7 @@
+         return;
+     done = true;
+
+-    win32_set_movie_wait_pump(preview_wait_step);
++    win32_set_movie_wait_pump(movie_wait_step);
+     com_define(IF_MMSTREAM, "AMSTREAM.dll", "IAMMultiMediaStream", g_mmstream,
+                std::size(g_mmstream));
+     com_define(IF_MEDIASTREAM, "AMSTREAM.dll", "IMediaStream", g_mediastream,

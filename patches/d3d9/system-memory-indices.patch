@@ -1,0 +1,132 @@
+--- a/graphics/d3d8-wgpu/src/d3d9.rs
++++ b/graphics/d3d8-wgpu/src/d3d9.rs
+@@ -3731,12 +3731,18 @@
+             "resource kind cannot be bound to this slot",
+         ));
+     }
+-    if registration.pool == resource::D3DPOOL_SYSTEMMEM
+-        || registration.pool == resource::D3DPOOL_SCRATCH
++    // D3D9 permits system-memory vertex and index streams on HWVP and SWVP
++    // devices. Their uploaded CPU byte snapshots feed the ordinary draw path.
++    let buffer = matches!(
++        registration.resource_type,
++        resource::D3DRTYPE_VERTEXBUFFER | resource::D3DRTYPE_INDEXBUFFER
++    );
++    if registration.pool == resource::D3DPOOL_SCRATCH
++        || (registration.pool == resource::D3DPOOL_SYSTEMMEM && !buffer)
+     {
+         return Err(RenderError::invalid(
+             "D3D9",
+-            "SYSTEMMEM and SCRATCH resources cannot be bound",
++            "this resource pool cannot be bound to the requested slot",
+         ));
+     }
+     Ok(())
+--- a/graphics/d3d8-wgpu/src/d3d9/resource.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/resource.rs
+@@ -327,7 +327,9 @@
+         }
+     }
+     if hi > lo {
+-        if default_pool || b.writable_dirty {
++        // A system-memory stream is drawn from its current CPU contents.
++        // Refresh the draw snapshot even if no managed dirty tracking was requested.
++        if default_pool || b.pool == D3DPOOL_SYSTEMMEM || b.writable_dirty {
+             if b.dirty_hi <= b.dirty_lo {
+                 b.dirty_lo = lo;
+                 b.dirty_hi = hi;
+--- a/dx/tests/d3d9_guest_tests.cpp
++++ b/dx/tests/d3d9_guest_tests.cpp
+@@ -10,6 +10,83 @@
+         ++g_failures;
+         fprintf(stderr, "FAIL: %s\n", name);
+     }
++}
++
++static void test_system_memory_buffers(uint32_t device) {
++    constexpr uint32_t system_memory = 2, scratch = 3, invalid = 0x8876086c;
++    const uint32_t out = sc(0x600), descriptor = sc(0x620);
++    check(call_method(device, 26, {60, 0, 0x44, system_memory, out, 0}) == 0,
++          "create system-memory vertex buffer");
++    uint32_t vb = rd32(out);
++    check(call_method(vb, 13, {descriptor}) == 0 && rd32(descriptor + 12) == system_memory,
++          "vertex descriptor preserves system-memory pool");
++    check(call_method(vb, 11, {0, 0, out, 0}) == 0, "lock system-memory vertices");
++    const uint32_t vertices = rd32(out);
++    const float xy[3][2] = {{0, 0}, {0, 16}, {16, 0}};
++    for (unsigned i = 0; i < 3; ++i) {
++        const float pos[] = {xy[i][0], xy[i][1], 0.5f, 1.0f};
++        memcpy(gm_ptr(vertices + i * 20), pos, sizeof pos);
++        wr32(vertices + i * 20 + 16, 0xffff0000);
++    }
++    check(call_method(vb, 12) == 0 && call_method(device, 100, {0, vb, 0, 20}) == 0,
++          "unlock and bind system-memory vertices");
++    check(call_method(device, 89, {0x44}) == 0 && call_method(device, 57, {22, 1}) == 0,
++          "select unculled transformed triangle");
++
++    auto check_draw = [&](bool red) {
++        check(call_method(device, 43, {0, 0, 1, 0xff000000, 0x3f800000, 0}) == 0,
++              "clear system-memory draw target");
++        check(call_method(device, 41) == 0, "begin system-memory draw");
++        check(call_method(device, 82, {4, 0, 0, 3, 1, 1}) == 0,
++              "draw primitive with system-memory indices and nonzero StartIndex");
++        check(call_method(device, 42) == 0, "end system-memory draw");
++        auto image = com_this(device, IF_D3DDEVICE9)->d3d9_device->present({}, {});
++        const unsigned p = (6 * 16 + 6) * 4;
++        check(image.status.code == recomp::d3d::StatusCode::Ok && image.bytes.size() == 16*16*4 &&
++              image.bytes[p] == (red ? 255 : 0) && image.bytes[p+1] == 0 && image.bytes[p+2] == 0,
++              red ? "indexed triangle rendered red" : "edited indices render a degenerate triangle");
++    };
++    for (uint32_t width : {2u, 4u}) {
++        const uint32_t format = width == 2 ? 101 : 102;
++        check(call_method(device, 27, {4*width, 8, format, system_memory, out, 0}) == 0,
++              "create system-memory writeonly index buffer");
++        uint32_t ib = rd32(out);
++        check(call_method(ib, 13, {descriptor}) == 0 && rd32(descriptor) == format &&
++              rd32(descriptor + 12) == system_memory, "index descriptor preserves format and pool");
++        check(call_method(ib, 11, {0, 0, out, 0}) == 0, "lock system-memory indices");
++        uint32_t indices = rd32(out);
++        for (unsigned i = 0; i < 4; ++i) {
++            uint32_t index = i == 0 ? 99 : i-1;
++            if (width == 2) wr16(indices + i*width, index);
++            else wr32(indices + i*width, index);
++        }
++        check(call_method(ib, 12) == 0 && call_method(device, 104, {ib}) == 0,
++              "unlock and bind system-memory indices");
++        uint32_t get_result = call_method(device, 105, {out});
++        uint32_t bound = get_result == 0 ? rd32(out) : 0;
++        check(bound == ib, "GetIndices returns the original system-memory object");
++        if (bound) call_method(bound, 2);
++        check_draw(true);
++        check(call_method(ib, 11, {3*width, width, out, 0x8000}) == 0,
++              "lock last index without managed dirty tracking");
++        if (width == 2) wr16(rd32(out), 1);
++        else wr32(rd32(out), 1);
++        check(call_method(ib, 12) == 0, "commit partial system-memory index write");
++        check_draw(false);
++        check(call_method(device, 104, {0}) == 0, "unbind system-memory indices");
++        call_method(ib, 2);
++    }
++    check(call_method(device, 27, {8, 0, 101, scratch, out, 0}) == 0, "create scratch indices");
++    uint32_t scratch_ib = rd32(out);
++    check(call_method(device, 104, {scratch_ib}) == invalid, "scratch indices cannot be bound");
++    call_method(scratch_ib, 2);
++    check(call_method(device, 23, {2, 2, 1, 0, 21, system_memory, out, 0}) == 0,
++          "create system-memory texture");
++    uint32_t texture = rd32(out);
++    check(call_method(device, 65, {0, texture}) == invalid, "system-memory texture cannot be bound");
++    call_method(texture, 2);
++    call_method(device, 100, {0, 0, 0, 0});
++    call_method(vb, 2);
+ }
+ 
+ static uint32_t device_fixture(uint32_t factory) {
+@@ -124,6 +201,8 @@
+     check(com_get(ib_id) != nullptr, "bound index retains COM identity");
+     check(call_method(device, 104, {0}) == 0, "unbind index buffer");
+     check(com_get(ib_id) == nullptr, "unbound index releases COM identity");
++    test_system_memory_buffers(device);
++    check(call_method(device, 100, {0, vb, 0, 20}) == 0, "restore original vertex stream");
+     check(call_method(device, 26, {128, 0, 0x44, 1, sc(32), 0}) == 0, "create OOM buffer");
+     uint32_t oom_vb = rd32(sc(32));
+     std::vector<uint32_t> exhausted;

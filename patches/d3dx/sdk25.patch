@@ -1,0 +1,566 @@
+--- a/dx/d3dx9.cpp
++++ b/dx/d3dx9.cpp
+@@ -266,7 +266,37 @@
+     {"d3dx9_27.dll", "D3DXVec3TransformNormal", 3, X_D3DXVec3TransformNormal},
+ };
+ 
++static void X_D3DXVec3Hermite(X86 *c) {
++    const uint32_t out = arg(c, 0);
++    for (unsigned i = 0; i < 5; ++i) {
++        if (!arg(c, i) || !gm_valid(arg(c, i), 12)) {
++            set_eax(c, 0);
++            return;
++        }
++    }
++    const float t = argf(c, 5), t2 = t*t, t3 = t2*t;
++    const float weight[] = {2*t3 - 3*t2 + 1, t3 - 2*t2 + t, 3*t2 - 2*t3, t3 - t2};
++    float result[3] = {};
++    for (unsigned j = 0; j < 4; ++j)
++        for (unsigned i = 0; i < 3; ++i)
++            result[i] += weight[j] * rf(arg(c, j + 1) + 4*i);
++    for (unsigned i = 0; i < 3; ++i)
++        wf(out + 4*i, result[i]);
++    set_eax(c, out);
++}
++
+ static const ImportShim g_d3dx9_exports[] = {
++    {"d3dx9_25.dll", "D3DXLoadVolumeFromVolume", 8, X_D3DXLoadVolumeFromVolume},
++    {"d3dx9_25.dll", "D3DXLoadVolumeFromMemory", 11, X_D3DXLoadVolumeFromMemory},
++    {"d3dx9_25.dll", "D3DXLoadSurfaceFromMemory", 10, X_D3DXLoadSurfaceFromMemory},
++    {"d3dx9_25.dll", "D3DXVec3Hermite", 6, X_D3DXVec3Hermite},
++    {"d3dx9_25.dll", "D3DXMatrixInverse", 3, X_D3DXMatrixInverse},
++    {"d3dx9_25.dll", "D3DXCreateTextureFromFileExW", 14, X_D3DXCreateTextureFromFileExW},
++    {"d3dx9_25.dll", "D3DXSaveSurfaceToFileW", 5, X_D3DXSaveSurfaceToFileW},
++    {"d3dx9_25.dll", "D3DXLoadSurfaceFromSurface", 8, X_D3DXLoadSurfaceFromSurface},
++    {"d3dx9_25.dll", "D3DXLoadSurfaceFromFileW", 8, X_D3DXLoadSurfaceFromFileW},
++    {"d3dx9_25.dll", "D3DXCreateVolumeTexture", 9, X_D3DXCreateVolumeTexture},
++    {"d3dx9_25.dll", "D3DXFilterTexture", 4, X_D3DXFilterTexture},
+     {"d3dx9_26.dll", "D3DXCreateEffectPool", 1, X_D3DX33CreateEffectPool},
+     {"d3dx9_26.dll", "D3DXCreateEffectFromResourceA", 9, X_D3DXCreateEffectFromResourceA},
+     {"d3dx9_26.dll", "D3DXMatrixMultiply", 3, X_D3DX33MatrixMultiply},
+--- a/dx/d3dx9tex.h
++++ b/dx/d3dx9tex.h
+@@ -14,3 +14,11 @@
+ void X_D3DXSaveSurfaceToFileA(X86 *c);
+ void X_D3DXSaveSurfaceToFileInMemory(X86 *c);
+ void X_D3DXSaveTextureToFileA(X86 *c);
++void X_D3DXCreateTextureFromFileExW(X86 *c);
++void X_D3DXSaveSurfaceToFileW(X86 *c);
++void X_D3DXLoadSurfaceFromFileW(X86 *c);
++void X_D3DXCreateVolumeTexture(X86 *c);
++void X_D3DXFilterTexture(X86 *c);
++void X_D3DXLoadVolumeFromVolume(X86 *c);
++void X_D3DXLoadVolumeFromMemory(X86 *c);
++void X_D3DXLoadSurfaceFromMemory(X86 *c);
+--- a/dx/d3d9.cpp
++++ b/dx/d3d9.cpp
+@@ -69,7 +69,7 @@
+ static ComObj *device_depthbuffer(ComObj *dev);
+ static void device_discard_implicit_surfaces(ComObj *dev);
+ static bool implicit_surface_externally_referenced(uint32_t field);
+-static void create_texture_wgpu(X86 *c, recomp::d3d::D3d9TextureKind kind);
++static void create_texture_wgpu(X86 *c, recomp::d3d::D3d9TextureKind kind, bool d3dx = false);
+ static void create_surface_wgpu(X86 *c, uint32_t out_index, uint32_t usage);
+ static ComObj *com_level_view(ComObj *tex, uint32_t face, uint32_t level, bool volume);
+ static void level_lock_wgpu(X86 *c, ComObj *o, uint32_t face, uint32_t level, bool volume,
+@@ -1330,7 +1330,7 @@
+     return s;
+ }
+ 
+-static void create_texture_wgpu(X86 *c, recomp::d3d::D3d9TextureKind kind) {
++static void create_texture_wgpu(X86 *c, recomp::d3d::D3d9TextureKind kind, bool d3dx) {
+     ComObj *dev = this_device9(c);
+     recomp::d3d::D3d9TextureRequest request{};
+     request.kind = kind;
+@@ -1361,7 +1361,15 @@
+         request.format = arg(c, 6);
+         request.pool = arg(c, 7);
+         out = arg(c, 8);
+-        request.shared_handle = arg(c, 9) != 0;
++        request.shared_handle = !d3dx && arg(c, 9) != 0;
++        if (d3dx) {
++            // D3DX_DEFAULT dimensions select 256; the default mip count is the full chain.
++            if (request.width == UINT32_MAX) request.width = 256;
++            if (request.height == UINT32_MAX) request.height = 256;
++            if (request.depth == UINT32_MAX) request.depth = 256;
++            if (request.levels == UINT32_MAX) request.levels = 0;
++            if (!request.format) request.format = 21; // D3DFMT_A8R8G8B8
++        }
+         iface = IF_D3DVOLUMETEXTURE9;
+         com_kind = K_D3D9VOLUMETEXTURE;
+         break;
+@@ -1582,7 +1590,7 @@
+     com_ret(c, D3D_OK9);
+ }
+ 
+-static void d3dx_create_from_file_ex(X86 *c, recomp::d3d::D3d9TextureKind kind) {
++static void d3dx_create_from_file_ex(X86 *c, recomp::d3d::D3d9TextureKind kind, bool wide = false) {
+     ComObj *dev = this_device9(c);
+     uint32_t file_addr = arg(c, 1);
+     recomp::d3d::D3dxCreateRequest request{};
+@@ -1649,11 +1657,11 @@
+         return;
+     }
+     com_out_ptr(out_addr, 0);
+-    if (!file_addr || !gm_valid(file_addr, 1)) {
+-        com_ret(c, D3DERR_INVALIDCALL);
+-        return;
+-    }
+-    std::string path = win32_host_path_op(gm_str(file_addr, 1024), WIN32_FILE_READ);
++    if (!file_addr || !gm_valid(file_addr, wide ? 2 : 1)) {
++        com_ret(c, D3DERR_INVALIDCALL);
++        return;
++    }
++    std::string path = win32_host_path_op(wide ? gm_wstr(file_addr) : gm_str(file_addr, 1024), WIN32_FILE_READ);
+     std::vector<uint8_t> bytes;
+     if (!d3dx_read_file(path, bytes)) {
+         com_ret(c, D3DERR_INVALIDCALL);
+@@ -1712,6 +1720,9 @@
+     com_ret(c, D3D_OK9);
+ }
+ 
++void X_D3DXCreateTextureFromFileExW(X86 *c) {
++    d3dx_create_from_file_ex(c, recomp::d3d::D3d9TextureKind::Texture2D, true);
++}
+ void X_D3DXCreateTextureFromFileExA(X86 *c) {
+     d3dx_create_from_file_ex(c, recomp::d3d::D3d9TextureKind::Texture2D);
+ }
+@@ -1902,6 +1913,316 @@
+     com_ret(c, bridge_result(c, status));
+ }
+ 
++void X_D3DXLoadSurfaceFromFileW(X86 *c) {
++    ComObj *dst = com_this(arg(c, 0));
++    uint32_t face = 0, level = 0;
++    bool volume = false;
++    ComObj *owner = dst && dst->kind == K_D3D9SURFACE ? level_owner(dst, &face, &level, &volume) : nullptr;
++    ComObj *dev = d3dx_device_of(owner);
++    const uint32_t file = arg(c, 3), info = arg(c, 7);
++    recomp::d3d::D3d9Rect dest_rect{}, src_rect{};
++    bool has_dest = false, has_src = false;
++    if (!dev || !owner->d3d9_resource || volume || !file || !gm_valid(file, 2) ||
++        !d3dx_srcinfo_ok(info) || !d3dx_rect(arg(c, 2), dest_rect, has_dest) ||
++        !d3dx_rect(arg(c, 4), src_rect, has_src)) {
++        com_ret(c, D3DERR_INVALIDCALL);
++        return;
++    }
++    if (arg(c, 1)) {
++        com_ret(c, E_NOTIMPL);
++        return;
++    }
++    std::vector<uint8_t> bytes;
++    if (!d3dx_read_file(win32_host_path_op(gm_wstr(file), WIN32_FILE_READ), bytes)) {
++        com_ret(c, 0x88760b59u); // D3DXERR_INVALIDDATA
++        return;
++    }
++    recomp::d3d::D3dxCreateRequest request{};
++    request.kind = recomp::d3d::D3d9TextureKind::Texture2D;
++    request.width = request.height = 0xfffffffdu; // D3DX_FROM_FILE
++    request.depth = request.levels = 1;
++    request.pool = 1;
++    request.filter = request.mip_filter = 1; // D3DX_FILTER_NONE
++    D3d9HostResource source;
++    auto created = source.create_d3dx_texture(*dev->d3d9_device, request,
++        rust::Slice<const uint8_t>(bytes.data(), bytes.size()));
++    if (created.status.code != recomp::d3d::StatusCode::Ok) {
++        com_ret(c, bridge_result(c, created.status));
++        return;
++    }
++    auto read = dev->d3d9_device->d3dx_surface_read(source, 0, 0, src_rect, has_src, arg(c, 6));
++    if (read.status.code != recomp::d3d::StatusCode::Ok) {
++        com_ret(c, bridge_result(c, read.status));
++        return;
++    }
++    auto status = dev->d3d9_device->d3dx_surface_store(
++        *owner->d3d9_resource, face, level, dest_rect, has_dest, *read.snapshot, arg(c, 5));
++    if (status.code == recomp::d3d::StatusCode::Ok)
++        d3dx_write_info(info, created.info);
++    com_ret(c, bridge_result(c, status));
++}
++
++void X_D3DXFilterTexture(X86 *c) {
++    ComObj *tex = com_this(arg(c, 0));
++    if (!tex || !tex->d3d9_resource || !d3dx_device_of(tex) ||
++        (tex->kind != K_D3D9TEXTURE && tex->kind != K_D3D9CUBETEXTURE && tex->kind != K_D3D9VOLUMETEXTURE)) {
++        com_ret(c, D3DERR_INVALIDCALL);
++        return;
++    }
++    auto &resource = *tex->d3d9_resource;
++    auto desc = resource.texture_descriptor();
++    if (desc.status.code != recomp::d3d::StatusCode::Ok) {
++        com_ret(c, bridge_result(c, desc.status));
++        return;
++    }
++    const uint32_t src = arg(c, 2) == UINT32_MAX ? 0 : arg(c, 2);
++    if (src >= desc.descriptor.levels) {
++        com_ret(c, D3DERR_INVALIDCALL);
++        return;
++    }
++    if (src + 1 == desc.descriptor.levels) {
++        com_ret(c, D3D_OK9);
++        return;
++    }
++    if (arg(c, 1) || tex->kind == K_D3D9VOLUMETEXTURE) {
++        com_ret(c, E_NOTIMPL);
++        return;
++    }
++    auto &device = *d3dx_device_of(tex)->d3d9_device;
++    const auto &d = desc.descriptor;
++    bool power_of_two = !(d.width & (d.width - 1)) && !(d.height & (d.height - 1));
++    const uint32_t filter = arg(c, 3) == UINT32_MAX ? (power_of_two ? 5u : 0x80005u) : arg(c, 3);
++    const uint32_t faces = tex->kind == K_D3D9CUBETEXTURE ? 6 : 1;
++    for (uint32_t face = 0; face < faces; ++face) {
++        for (uint32_t level = src + 1; level < desc.descriptor.levels; ++level) {
++            recomp::d3d::D3d9Rect rect{};
++            auto read = device.d3dx_surface_read(resource, face, level - 1, rect, false, 0);
++            if (read.status.code != recomp::d3d::StatusCode::Ok) {
++                com_ret(c, bridge_result(c, read.status));
++                return;
++            }
++            auto stored = device.d3dx_surface_store(resource, face, level, rect, false, *read.snapshot, filter);
++            if (stored.code != recomp::d3d::StatusCode::Ok) {
++                com_ret(c, bridge_result(c, stored));
++                return;
++            }
++        }
++    }
++    com_ret(c, D3D_OK9);
++}
++
++struct D3dxRegion {
++    uint32_t left, top, right, bottom, front, back;
++};
++
++static bool d3dx_region(uint32_t addr, bool volume, D3dxRegion &region) {
++    if (!addr || !gm_valid(addr, volume ? 24 : 16))
++        return false;
++    region = {rd32(addr), rd32(addr + 4), rd32(addr + 8), rd32(addr + 12),
++              volume ? rd32(addr + 16) : 0, volume ? rd32(addr + 20) : 1};
++    return region.left < region.right && region.top < region.bottom && region.front < region.back;
++}
++
++struct D3dxRows {
++    std::vector<uint8_t> bytes;
++    uint32_t row_size = 0, rows = 0, slices = 0;
++};
++
++// Copy a caller's pitched source into tightly packed storage before locking the
++// destination. A source may be a sub-rectangle of an atlas, or alias the target.
++static uint32_t d3dx_read_rows(D3dxRows &out, uint32_t pixels, uint32_t pitch, uint32_t slice,
++                               uint32_t format, const D3dxRegion &r) {
++    uint32_t unit = recomp::d3d::block_bytes(format);
++    const uint32_t block = unit ? 4 : 1;
++    if (!unit) {
++        switch (format) {
++        case 20: unit = 3; break; // R8G8B8
++        case 64: case 63: case 112: case 114: unit = 4; break;
++        case 110: case 113: case 115: unit = 8; break;
++        case 111: case 117: unit = 2; break;
++        case 116: unit = 16; break;
++        default: unit = recomp::d3d::format_bytes(format); break;
++        }
++    }
++    if (!unit || r.left % block || r.top % block)
++        return E_NOTIMPL;
++    const uint64_t row_begin = uint64_t(r.left / block) * unit;
++    const uint64_t row_end = ((uint64_t(r.right) + block - 1) / block) * unit;
++    const uint32_t first_row = r.top / block;
++    const uint32_t end_row = uint32_t((uint64_t(r.bottom) + block - 1) / block);
++    if (!pixels || row_end > pitch || (r.back > 1 && uint64_t(end_row) * pitch > slice))
++        return D3DERR_INVALIDCALL;
++    // Both terms fit uint64_t, but must be checked before combining them.
++    const uint64_t slice_offset = uint64_t(r.back - 1) * slice;
++    const uint64_t row_extent = uint64_t(end_row - 1) * pitch + row_end;
++    if (slice_offset > GUEST_SIZE || row_extent > GUEST_SIZE ||
++        uint64_t(pixels) + slice_offset + row_extent > GUEST_SIZE)
++        return D3DERR_INVALIDCALL;
++    out.row_size = uint32_t(row_end - row_begin);
++    out.rows = end_row - first_row;
++    out.slices = r.back - r.front;
++    out.bytes.resize(size_t(out.row_size) * out.rows * out.slices);
++    size_t dst = 0;
++    for (uint32_t z = r.front; z < r.back; ++z) {
++        for (uint32_t row = first_row; row < end_row; ++row) {
++            uint32_t src = uint32_t(uint64_t(pixels) + uint64_t(z)*slice + uint64_t(row)*pitch + row_begin);
++            memcpy(out.bytes.data() + dst, gm_ptr(src), out.row_size);
++            dst += out.row_size;
++        }
++    }
++    return D3D_OK9;
++}
++
++void X_D3DXLoadSurfaceFromMemory(X86 *c) {
++    ComObj *dst = com_this(arg(c, 0), IF_D3DSURFACE9);
++    uint32_t face = 0, level = 0;
++    bool volume = false;
++    ComObj *owner = level_owner(dst, &face, &level, &volume);
++    ComObj *dev = d3dx_device_of(owner);
++    D3dxRegion src{};
++    recomp::d3d::D3d9Rect dest_rect{};
++    bool has_dest = false;
++    if (!dev || !owner->d3d9_resource || volume || !d3dx_region(arg(c, 7), false, src) ||
++        !d3dx_rect(arg(c, 2), dest_rect, has_dest)) {
++        com_ret(c, D3DERR_INVALIDCALL);
++        return;
++    }
++    if (arg(c, 1) || arg(c, 6)) {
++        com_ret(c, E_NOTIMPL);
++        return;
++    }
++    uint32_t format = arg(c, 4);
++    D3dxRows rows;
++    auto hr = d3dx_read_rows(rows, arg(c, 3), arg(c, 5), 0, format, src);
++    if (hr != D3D_OK9) {
++        com_ret(c, hr);
++        return;
++    }
++    recomp::d3d::D3d9TextureRequest request{};
++    request.kind = recomp::d3d::D3d9TextureKind::Texture2D;
++    request.width = src.right - src.left;
++    request.height = src.bottom - src.top;
++    request.depth = request.levels = 1;
++    request.format = format;
++    request.pool = 1;
++    D3d9HostResource staging;
++    auto created = staging.create_texture(*dev->d3d9_device, request);
++    if (created.status.code != recomp::d3d::StatusCode::Ok) {
++        com_ret(c, bridge_result(c, created.status));
++        return;
++    }
++    recomp::d3d::D3d9LevelLockRequest lock_request{};
++    lock_request.full_region = true;
++    auto layout = staging.level_lock_prepare(lock_request);
++    if (layout.status.code != recomp::d3d::StatusCode::Ok || layout.total != rows.bytes.size() ||
++        layout.pitch != rows.row_size) {
++        com_ret(c, D3DERR_INVALIDCALL);
++        return;
++    }
++    auto locked = staging.level_lock_commit(lock_request);
++    if (locked.status.code != recomp::d3d::StatusCode::Ok) {
++        com_ret(c, bridge_result(c, locked.status));
++        return;
++    }
++    auto uploaded = staging.level_unlock(0, 0, rust::Slice<const uint8_t>(rows.bytes.data(), rows.bytes.size()));
++    if (uploaded.status.code != recomp::d3d::StatusCode::Ok) {
++        com_ret(c, bridge_result(c, uploaded.status));
++        return;
++    }
++    recomp::d3d::D3d9Rect entire{};
++    auto read = dev->d3d9_device->d3dx_surface_read(staging, 0, 0, entire, false, arg(c, 9));
++    if (read.status.code != recomp::d3d::StatusCode::Ok) {
++        com_ret(c, bridge_result(c, read.status));
++        return;
++    }
++    auto status = dev->d3d9_device->d3dx_surface_store(
++        *owner->d3d9_resource, face, level, dest_rect, has_dest, *read.snapshot, arg(c, 8));
++    com_ret(c, bridge_result(c, status));
++}
++
++static uint32_t d3dx_volume_region(X86 *c, ComObj *volume, uint32_t box,
++                                    D3dxRegion &region, uint32_t &format) {
++    if (!volume || !volume->d3d9_parent)
++        return D3DERR_INVALIDCALL;
++    ComObj *owner = com_get(volume->d3d9_parent);
++    if (!owner || !owner->d3d9_resource)
++        return D3DERR_INVALIDCALL;
++    auto result = owner->d3d9_resource->texture_volume_descriptor(volume->d3d9_level);
++    if (result.status.code != recomp::d3d::StatusCode::Ok)
++        return bridge_result(c, result.status);
++    const auto &d = result.descriptor;
++    format = d.format;
++    region = {0, 0, d.width, d.height, 0, d.depth};
++    if (box && (!d3dx_region(box, true, region) || region.right > d.width ||
++                region.bottom > d.height || region.back > d.depth))
++        return D3DERR_INVALIDCALL;
++    return D3D_OK9;
++}
++
++// The native volume copy supports same-format boxes of equal extents, including
++// padded rows/slices and DXT blocks. Decline conversions the backend cannot do.
++static uint32_t d3dx_load_volume(X86 *c, bool from_memory) {
++    if (arg(c, 1) || arg(c, from_memory ? 7 : 4) || arg(c, from_memory ? 10 : 7))
++        return E_NOTIMPL;
++    const uint32_t filter = arg(c, from_memory ? 9 : 6);
++    if (filter != UINT32_MAX && (filter < 1 || filter > 5))
++        return E_NOTIMPL;
++    auto dst = com_this(arg(c, 0), IF_D3DVOLUME9);
++    uint32_t dst_format, src_format;
++    D3dxRegion target, source;
++    uint32_t hr = d3dx_volume_region(c, dst, arg(c, 2), target, dst_format);
++    if (hr) return hr;
++    ComObj *src = nullptr;
++    if (from_memory) {
++        if (!d3dx_region(arg(c, 8), true, source)) return D3DERR_INVALIDCALL;
++        src_format = arg(c, 4);
++    } else {
++        src = com_this(arg(c, 3), IF_D3DVOLUME9);
++        hr = d3dx_volume_region(c, src, arg(c, 5), source, src_format);
++        if (hr) return hr;
++    }
++    if (src_format != dst_format || source.right - source.left != target.right - target.left ||
++        source.bottom - source.top != target.bottom - target.top ||
++        source.back - source.front != target.back - target.front)
++        return E_NOTIMPL;
++    const uint32_t lock = heap_alloc(12, true, 4);
++    if (!lock) return E_OUTOFMEMORY;
++    D3dxRows rows;
++    if (from_memory) {
++        hr = d3dx_read_rows(rows, arg(c, 3), arg(c, 5), arg(c, 6), src_format, source);
++    } else {
++        level_lock_wgpu(c, src, 0, 0, true, 0, 0, 0x10, lock, true);
++        hr = c->r[0];
++        if (!hr) {
++            hr = d3dx_read_rows(rows, rd32(lock + 8), rd32(lock), rd32(lock + 4), src_format, source);
++            level_unlock_wgpu(c, src, 0, 0);
++            if (!hr) hr = c->r[0];
++        }
++    }
++    if (!hr) {
++        level_lock_wgpu(c, dst, 0, 0, true, 0, arg(c, 2), 0, lock, true);
++        hr = c->r[0];
++        if (!hr) {
++            const uint32_t pitch = rd32(lock), slice = rd32(lock + 4), bits = rd32(lock + 8);
++            for (uint32_t z = 0; z < rows.slices; ++z)
++                for (uint32_t y = 0; y < rows.rows; ++y)
++                    memcpy(gm_ptr(bits + z*slice + y*pitch),
++                           rows.bytes.data() + (size_t(z)*rows.rows + y)*rows.row_size, rows.row_size);
++            level_unlock_wgpu(c, dst, 0, 0);
++            hr = c->r[0];
++        }
++    }
++    heap_free(lock);
++    return hr;
++}
++
++void X_D3DXLoadVolumeFromVolume(X86 *c) {
++    com_ret(c, d3dx_load_volume(c, false));
++}
++void X_D3DXLoadVolumeFromMemory(X86 *c) {
++    com_ret(c, d3dx_load_volume(c, true));
++}
++
+ static bool d3dx_encode_surface(X86 *c, recomp::d3d::D3dxBytesResult &result) {
+     uint32_t format = arg(c, 1);
+     ComObj *src = com_this(arg(c, 2));
+@@ -1936,21 +2257,28 @@
+     return true;
+ }
+ 
+-void X_D3DXSaveSurfaceToFileA(X86 *c) {
++static void d3dx_save_surface_file(X86 *c, bool wide) {
+     uint32_t file_addr = arg(c, 0);
+-    if (!file_addr || !gm_valid(file_addr, 1)) {
++    if (!file_addr || !gm_valid(file_addr, wide ? 2 : 1)) {
+         com_ret(c, D3DERR_INVALIDCALL);
+         return;
+     }
+     recomp::d3d::D3dxBytesResult result;
+     if (!d3dx_encode_surface(c, result))
+         return;
+-    std::string path = win32_host_path_op(gm_str(file_addr, 1024), WIN32_FILE_WRITE);
++    std::string path = win32_host_path_op(wide ? gm_wstr(file_addr) : gm_str(file_addr, 1024), WIN32_FILE_WRITE);
+     if (!d3dx_write_file(path, result.bytes.data(), result.bytes.size())) {
+         com_ret(c, D3DERR_INVALIDCALL);
+         return;
+     }
+     com_ret(c, D3D_OK9);
++}
++
++void X_D3DXSaveSurfaceToFileA(X86 *c) {
++    d3dx_save_surface_file(c, false);
++}
++void X_D3DXSaveSurfaceToFileW(X86 *c) {
++    d3dx_save_surface_file(c, true);
+ }
+ 
+ void X_D3DXSaveSurfaceToFileInMemory(X86 *c) {
+@@ -4335,6 +4663,9 @@
+     create_texture_wgpu(c, recomp::d3d::D3d9TextureKind::Cube);
+ }
+ 
++void X_D3DXCreateVolumeTexture(X86 *c) {
++    create_texture_wgpu(c, recomp::d3d::D3d9TextureKind::Volume, true);
++}
+ void Dev_CreateVolumeTexture(X86 *c) {
+     create_texture_wgpu(c, recomp::d3d::D3d9TextureKind::Volume);
+ }
+--- a/dx/tests/d3d9_guest_tests.cpp
++++ b/dx/tests/d3d9_guest_tests.cpp
+@@ -36,6 +36,65 @@
+     return rd32(sc(0x3c0));
+ }
+ 
++static void test_sdk25(uint32_t device) {
++    auto sdk = [](const char *name) { return tramp("d3dx9_25.dll", name); };
++    uint32_t out = sc(0x600), rect = sc(0x610), box = sc(0x640), pixels = sc(0x700), lock = sc(0x680);
++    // Two pixels per row plus sentinel padding in the source.
++    wr32(rect, 1); wr32(rect + 4, 0); wr32(rect + 8, 3); wr32(rect + 12, 2);
++    for (unsigned i = 0; i < 8; ++i)
++        wr32(pixels + i * 4, 0xff000000u | (0x00010101u * (i * 13)));
++    check(call_method(device, 23, {2, 2, 2, 0, 21, 1, out, 0}) == 0, "texture for D3DX upload");
++    uint32_t texture = rd32(out);
++    if (!texture) return;
++    check(call_method(texture, 18, {0, out}) == 0, "level zero for SDK 25");
++    uint32_t surface = rd32(out);
++    if (!surface) return;
++    check(call_shim(sdk("D3DXLoadSurfaceFromMemory"),
++                    {surface, 0, 0, pixels, 21, 16, 0, rect, 1, 0}) == 0, "pitched D3DX upload");
++    check(call_method(surface, 13, {lock, 0, 0x10}) == 0, "lock uploaded surface");
++    uint32_t bits = rd32(lock + 4);
++    check(bits && rd32(bits) == rd32(pixels + 4) &&
++          rd32(bits + rd32(lock) + 4) == rd32(pixels + 24), "surface crop preserves both rows");
++    call_method(surface, 14);
++    check(call_shim(sdk("D3DXFilterTexture"), {texture, 0, 0, 5}) == 0, "filter mip chain");
++    check(call_method(texture, 19, {1, lock, 0, 0x10}) == 0, "lock generated mip");
++    check((rd32(rd32(lock + 4)) & 255) == 45 || (rd32(rd32(lock + 4)) & 255) == 46, "box-filtered mip");
++    call_method(texture, 20, {1});
++    uint32_t name = sc(0x800);
++    gm_put_wstr(name, "D3DX-25-ø.dds", 128);
++    check(call_shim(sdk("D3DXSaveSurfaceToFileW"), {name, 4, surface, 0, 0}) == 0, "wide DDS save");
++    check(call_shim(sdk("D3DXLoadSurfaceFromFileW"), {surface, 0, 0, name, 0, 1, 0, 0}) == 0,
++          "wide DDS surface load");
++    wr32(out, 0);
++    check(call_shim(sdk("D3DXCreateTextureFromFileExW"),
++                    {device, name, 2, 2, 1, 0, 21, 1, 1, 1, 0, 0, 0, out}) == 0 && rd32(out),
++          "wide DDS texture load");
++    if (rd32(out)) call_method(rd32(out), 2);
++    call_method(surface, 2);
++    call_method(texture, 2);
++    wr32(out, 0);
++    check(call_shim(sdk("D3DXCreateVolumeTexture"), {device, 2, 1, 2, 1, 0, 21, 1, out}) == 0,
++          "volume texture creation");
++    uint32_t volume_texture = rd32(out);
++    if (!volume_texture) return;
++    check(call_method(volume_texture, 18, {0, out}) == 0, "volume level zero");
++    uint32_t volume = rd32(out);
++    if (!volume) return;
++    const uint32_t region[] = {0, 0, 2, 1, 0, 2};
++    memcpy(gm_ptr(box), region, sizeof region);
++    check(call_shim(sdk("D3DXLoadVolumeFromMemory"),
++                    {volume, 0, 0, pixels, 21, 12, 16, 0, box, 1, 0}) == 0, "pitched volume upload");
++    check(call_shim(sdk("D3DXLoadVolumeFromVolume"), {volume, 0, 0, volume, 0, 0, 1, 0}) == 0,
++          "alias-safe volume copy");
++    check(call_method(volume, 9, {lock, 0, 0x10}) == 0, "lock uploaded volume");
++    bits = rd32(lock + 8);
++    check(bits && rd32(bits) == rd32(pixels) && rd32(bits + rd32(lock + 4) + 4) == rd32(pixels + 20),
++          "volume upload preserves both slices");
++    call_method(volume, 10);
++    call_method(volume, 2);
++    call_method(volume_texture, 2);
++}
++
+ int main() {
+     mem_init();
+     imports_init();
+@@ -51,6 +110,11 @@
+     uint32_t device = device_fixture(factory);
+     if (!device)
+         return 1;
++    if (getenv("FABLE_TEST_D3DX25")) {
++        test_sdk25(device);
++        printf("D3DX9_25 graphics: %d checks, %d failures\n", g_checks, g_failures);
++        return g_failures != 0;
++    }
+     constexpr uint32_t invalid = 0x8876086c;
+     wr32(sc(0), 0xabcdef01);
+     check(call_method(device, 26, {0, 0, 0x44, 1, sc(0), 0}) == invalid && rd32(sc(0)) == 0,

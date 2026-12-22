@@ -1,0 +1,164 @@
+--- a/host/gpu/fable_visibility.h
++++ b/host/gpu/fable_visibility.h
+@@ -0,0 +1,9 @@
++#pragma once
++
++#include <atomic>
++
++// Published only by the SDL event thread. Losing input focus alone must
++// not suppress presentation. Headless programs leave this at its default.
++namespace fable_presentation {
++inline std::atomic<bool> hidden{false};
++}
+--- a/host/sdl/main.cpp
++++ b/host/sdl/main.cpp
+@@ -43,6 +43,7 @@
+ #include "../../mods/mods_internal.h"
+ #include "../midi.h"
+ #include "../present.h"
++#include "../gpu/fable_visibility.h"
+ #include "../../runtime/display_seam.h"
+ #include "../window_presentation.h"
+ #include "keymap.h"
+@@ -1586,6 +1587,18 @@
+             break;
+         handle_event(event);
+     }
++    if (g_window && SDL_IsMainThread()) {
++        const auto flags = SDL_GetWindowFlags(g_window);
++        // The first sealed frame is what makes SDL show this window.
++        // Never suppress it, or frames intended for the dialog surface.
++        const bool hidden = g_game_window_shown && !g_viewport_active &&
++            (flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED));
++        if (hidden != fable_presentation::hidden.load(std::memory_order_relaxed)) {
++            fable_presentation::hidden.store(hidden, std::memory_order_relaxed);
++            if (getenv("FABLE_TRACE_DRAW_QUEUE"))
++                fprintf(stderr, "[fable-visibility] hidden=%d\n", int(hidden));
++        }
++    }
+     // Input that was only QUEUED still counts as input having arrived: the
+     // guest should re-check its condition and come back through the tick,
+     // which is where the queue is applied.
+--- a/dx/d3d9.cpp
++++ b/dx/d3d9.cpp
+@@ -8,6 +8,7 @@
+ #include "../runtime/memory.h"
+ #include "../host/gpu/fable_samples.h"
+ #include "../host/gpu/fable_producer.h"
++#include "../host/gpu/fable_visibility.h"
+ #include "host_api.h"
+ #include "frame_dump.h"
+ #include "d3d9_constants.inc"
+@@ -1092,6 +1093,12 @@
+     com_ret(c, bridge_result(c, dev->d3d9_device->clear(flags, color, z, arg(c, 6), rect_slice)));
+ }
+
++static double d3d9_refresh_delay(uint32_t interval) {
++    const int refreshes = interval == 0x80000000u ? 0 :
++        interval >= 8u ? 4 : interval >= 4u ? 3 : interval == 2u ? 2 : 1;
++    return host_present_refresh_delay(refreshes);
++}
++
+ // (this, pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion). The back
+ // buffer goes to the host as a 32-bit frame: the first thing this module puts
+ // on screen.
+@@ -1135,6 +1142,22 @@
+     bool presented = false;
+     if (!dx_dump_enabled() && direct && dev->d3d9_device->native_present_available &&
+         !host_display_needs_pixel_frame()) {
++#if defined(__APPLE__)
++        if (fable_presentation::hidden.load(std::memory_order_relaxed)) {
++            const auto background = dev->d3d9_device->present_hidden(srs, drs);
++            if (background.code != recomp::d3d::StatusCode::Ok) {
++                com_ret(c, bridge_result(c, background));
++                return;
++            }
++            // Respect the original presentation interval without accounting
++            // this as a new image shown to the player.
++            const double delay = d3d9_refresh_delay(present_params.presentation_interval);
++            if (delay > 0)
++                guest_sleep_ms((uint32_t)(delay * 1000.0));
++            com_ret(c, D3D_OK9);
++            return;
++        }
++#endif
+         auto result = dev->d3d9_device->present_handoff(srs, drs);
+         if (tracing) handoff = fable_spikes::stamp();
+         if (result.status.code == recomp::d3d::StatusCode::Ok) {
+@@ -1185,9 +1208,7 @@
+         }
+     }
+     const uint32_t interval = dev->d3d9_device->effective_present().presentation_interval;
+-    const int refreshes = interval == 0x80000000u ? 0 :
+-        interval >= 8u ? 4 : interval >= 4u ? 3 : interval == 2u ? 2 : 1;
+-    const double delay = host_present_refresh_delay(refreshes);
++    const double delay = d3d9_refresh_delay(interval);
+     const auto slept = tracing ? fable_spikes::stamp() : 0;
+     if (delay > 0)
+         guest_sleep_ms((uint32_t)(delay * 1000.0));
+--- a/dx/d3d_bridge_helpers.h
++++ b/dx/d3d_bridge_helpers.h
+@@ -203,6 +203,10 @@
+                                          rust::Slice<const recomp::d3d::D3d9Rect> dst_rect) {
+         return recomp::d3d::d3d9_present(*value, src_rect, dst_rect);
+     }
++    recomp::d3d::Status present_hidden(rust::Slice<const recomp::d3d::D3d9Rect> src_rect,
++                                      rust::Slice<const recomp::d3d::D3d9Rect> dst_rect) {
++        return recomp::d3d::d3d9_present_hidden(*value, src_rect, dst_rect);
++    }
+     recomp::d3d::FrameHandoffResult
+     present_handoff(rust::Slice<const recomp::d3d::D3d9Rect> src_rect,
+                     rust::Slice<const recomp::d3d::D3d9Rect> dst_rect) {
+--- a/graphics/d3d8-wgpu/src/bridge.rs
++++ b/graphics/d3d8-wgpu/src/bridge.rs
+@@ -1457,6 +1457,11 @@
+             dst_rect: &[D3d9Rect],
+         ) -> D3d9FrameResult;
+         fn d3d9_present_readback(device: &D3d9Device) -> D3d9FrameResult;
++        fn d3d9_present_hidden(
++            device: &mut D3d9Device,
++            src_rect: &[D3d9Rect],
++            dst_rect: &[D3d9Rect],
++        ) -> Status;
+         fn d3d9_present_handoff(
+             device: &mut D3d9Device,
+             src_rect: &[D3d9Rect],
+@@ -1944,7 +1949,8 @@
+     d3d9_get_viewport, d3d9_level_bytes, d3d9_level_lock_commit, d3d9_level_lock_prepare,
+     d3d9_level_unlock, d3d9_lod, d3d9_multiply_transform, d3d9_note_binding_refresh,
+     d3d9_number_of_swap_chains, d3d9_preload,
+-    d3d9_prepare_resource_reset, d3d9_present, d3d9_present_handoff, d3d9_present_readback,
++    d3d9_prepare_resource_reset, d3d9_present, d3d9_present_handoff, d3d9_present_hidden,
++    d3d9_present_readback,
+     d3d9_priority, d3d9_readback_level, d3d9_register_resource, d3d9_registered_resource_ids,
+     d3d9_reset, d3d9_reset_ready, d3d9_resource_type, d3d9_set_autogen_filter, d3d9_set_clip_plane,
+     d3d9_set_fvf_binding, d3d9_set_indices, d3d9_set_light, d3d9_set_light_enable, d3d9_set_lod,
+--- a/graphics/d3d8-wgpu/src/d3d9.rs
++++ b/graphics/d3d8-wgpu/src/d3d9.rs
+@@ -2701,6 +2701,26 @@
+         },
+         Err(error) => frame_fail(status(error.kind.status_code(), error.message)),
+     }
++}
++
++// Maintain D3D9 presentation state for readbacks while the OS cannot show
++// the layer. Never take a native frame slot away from an in-flight drawable.
++pub fn d3d9_present_hidden(
++    device: &mut D3d9Device,
++    src_rect: &[crate::bridge::D3d9Rect],
++    dst_rect: &[crate::bridge::D3d9Rect],
++) -> Status {
++    if let Err(status) = prepare_present(device, src_rect, dst_rect) {
++        return status;
++    }
++    let gpu = match bridge_gpu(device) {
++        Ok(gpu) => gpu,
++        Err(error) => return bridge_error(error),
++    };
++    gpu.submit_pending();
++    device.draw.exclusive().last_camera.take();
++    commit_presented(device);
++    status(StatusCode::Ok, "")
+ }
+
+ pub fn d3d9_present_handoff(

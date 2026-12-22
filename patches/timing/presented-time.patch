@@ -1,0 +1,229 @@
+--- /dev/null
++++ b/host/gpu/fable_pacing.h
+@@ -0,0 +1,46 @@
++#pragma once
++#include <cerrno>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <cstdint>
++
++namespace fable_pacing {
++struct Frame {
++    uint64_t id = 0;
++    uint64_t epoch = 0;
++    bool repeat = false;
++    double sealed = 0;
++    int render_w = 0, render_h = 0;
++    const char *source = "unattributed";
++};
++inline thread_local Frame current;
++inline FILE *trace() {
++    static FILE *file = []() -> FILE * {
++        const char *path = std::getenv("FABLE_PACING_TRACE");
++        if (!path || !*path) return nullptr;
++        FILE *out = std::fopen(path, "wx");
++        if (!out) {
++            std::fprintf(stderr, "Fable pacing: cannot create %s (%s)\n", path, std::strerror(errno));
++            return nullptr;
++        }
++        std::fputs("event,time_s,frame_id,epoch,repeat,sealed_s,width,height,vsync,gpu,work_ms,tick,tick_hz,render_w,render_h,source\n", out);
++        std::fflush(out);
++        return out;
++    }();
++    return file;
++}
++// POSIX stdio serializes each call across the guest and the drawable callback threads.
++// Flush periodically so a crash only loses the most recent partial batch.
++inline void flush_periodically(FILE *out) {
++    static thread_local unsigned rows = 0;
++    if (++rows % 60 == 0) std::fflush(out);
++}
++inline void simulation_tick(double start, double cpu_ms, int32_t tick, int32_t rate) {
++    FILE *out = trace();
++    if (!out) return;
++    std::fprintf(out, "simulation,%.9f,,,,,,,,,%.6f,%d,%d,,,fable-tlc\n",
++                 start, cpu_ms, tick, rate);
++    flush_periodically(out);
++}
++}
+--- /dev/null
++++ b/host/gpu/fable_pacing_layer.h
+@@ -0,0 +1,43 @@
++// Included by the Objective-C++ macOS surface implementation.
++#pragma once
++#import <Metal/Metal.h>
++#import <QuartzCore/CAMetalLayer.h>
++#include "fable_pacing.h"
++
++@interface FablePacingLayer : CAMetalLayer
++@end
++
++@implementation FablePacingLayer
++- (id<CAMetalDrawable>)nextDrawable {
++    id<CAMetalDrawable> drawable = [super nextDrawable];
++    if (!drawable) return nil;
++    const auto frame = fable_pacing::current;
++    const NSInteger width = drawable.texture.width, height = drawable.texture.height;
++    const BOOL sync = self.displaySyncEnabled;
++    NSString *deviceName = self.device.name;
++    [drawable addPresentedHandler:^(id<MTLDrawable> displayed) {
++        FILE *out = fable_pacing::trace();
++        // dropped drawables report 0. Keep them distinguishable from physical presents.
++        const double time = displayed.presentedTime;
++        const double timestamp = time > 0 ? time : CACurrentMediaTime();
++        std::fprintf(out, "%s,%.9f,%llu,%llu,%d,%.9f,%ld,%ld,%d,\"%s\",,,,%d,%d,%s\n",
++                     time > 0 ? "present" : "undisplayed", timestamp, (unsigned long long)frame.id,
++                     (unsigned long long)frame.epoch, int(frame.repeat), frame.sealed,
++                     (long)width, (long)height, int(sync), deviceName.UTF8String,
++                     frame.render_w, frame.render_h, frame.source);
++        fable_pacing::flush_periodically(out);
++    }];
++    return drawable;
++}
++@end
++
++static CAMetalLayer *fable_traced_surface(CAMetalLayer *parent) {
++    if (!fable_pacing::trace()) return parent;
++    FablePacingLayer *layer = [FablePacingLayer layer];
++    layer.frame = parent.bounds;
++    layer.contentsScale = parent.contentsScale;
++    layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
++    layer.drawableSize = parent.drawableSize;
++    [parent addSublayer:layer];
++    return layer;
++}
+--- a/host/gpu/wgpu_surface.mm
++++ b/host/gpu/wgpu_surface.mm
+@@ -5,6 +5,9 @@
+ #include <mutex>
+ #include <unordered_set>
+ #include <unordered_map>
++#if TARGET_OS_OSX
++#include "fable_pacing_layer.h"
++#endif
+ 
+ namespace gpu {
+ namespace {
+@@ -28,6 +31,9 @@
+         SDL_Metal_DestroyView(view);
+         return nullptr;
+     }
++#if TARGET_OS_OSX
++    surface = (__bridge void *)fable_traced_surface((__bridge CAMetalLayer *)surface);
++#endif
+     std::lock_guard lock(surface_mutex);
+     window_surfaces.emplace(surface, view);
+     return surface;
+--- a/host/present_thread.cpp
++++ b/host/present_thread.cpp
+@@ -1,4 +1,6 @@
+ #include "page_overlay.h"
++#include "gpu/fable_pacing.h"
++#include "game_config.h"
+ #include "../runtime/display_seam.h"
+ // Worker-owned swapchain and sealed-frame mailbox, over gpu.h. No window code here.
+ #include "present.h"
+@@ -908,7 +910,14 @@
+             s.sweep();
+         };
+         callbacks.select = [](void *opaque, double ts) noexcept -> void * {
+-            return static_cast<Service *>(opaque)->select_turn(ts);
++            auto *turn = static_cast<Service *>(opaque)->select_turn(ts);
++            if (turn && fable_pacing::trace()) {
++                const auto &f = turn->frame;
++                const auto state = f->status();
++                fable_pacing::current = {f->frame_id, f->epoch, bool(state.repeat), state.sealed_ts,
++                                         int(f->input.guest_w), int(f->input.guest_h), RECOMP_GAME_ID};
++            }
++            return turn;
+         };
+         callbacks.prefix = [](void *opaque, void *payload) noexcept -> uint8_t {
+             auto &s = *static_cast<Service *>(opaque);
+@@ -973,6 +982,7 @@
+         callbacks.release = [](void *payload) noexcept { delete static_cast<Turn *>(payload); };
+         rc_presenter_run(callbacks, surface.get(), ts, fake, automatic, offscreen,
+                          g_present_suspended.load());
++        fable_pacing::current = {};
+     }
+     void start_worker() {
+         std::lock_guard lock(mutex);
+--- a/runtime/call_trace.cpp
++++ b/runtime/call_trace.cpp
+@@ -23,6 +23,8 @@
+ // * Nothing here allocates or holds a C++ owner across the guest call: a guest
+ //   longjmp can cross these frames, and the state is process-lifetime POD.
+ #include "call_trace.h"
++#include "game_config.h"
++#include "../host/gpu/fable_pacing.h"
+ 
+ #include "x86.h"
+ #include "guest.h"
+@@ -33,6 +35,9 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <stdint.h>
++#if defined(__APPLE__)
++#include <time.h>
++#endif
+ 
+ // The generated table owns these strongly. The weak fallbacks let a build with
+ // no translation (the runtime unit tests, a stub host that links boot.cpp)
+@@ -80,6 +85,7 @@
+ 
+ struct TraceState {
+     uint32_t addr;
++    bool simulation;
+     uint32_t index; // index into the owning table
+     const RecompModule *module;
+     char label[kLabelCap];
+@@ -333,6 +339,24 @@
+         return;
+     TraceState *st = &g_traces[slot];
+ 
++    if (st->simulation) {
++        const uint32_t package = read_stack(c->r[R_ESP], 4);
++        const int32_t tick = package && gm_valid(package, 4) ? int32_t(rd32(package)) : -1;
++        const int32_t rate = gm_valid(0x01375550, 4) ? int32_t(rd32(0x01375550)) : 0;
++        const double start = os_monotonic_ns() * 1e-9;
++#if defined(__APPLE__)
++        const auto cpu_start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++#endif
++        if (st->next) st->next(c, st->index);
++        else recomp_base_ptrs[st->index](c);
++#if defined(__APPLE__)
++        const double cpu_ms = (clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpu_start) * 1e-6;
++#else
++        const double cpu_ms = -1;
++#endif
++        fable_pacing::simulation_tick(start, cpu_ms, tick, rate);
++        return;
++    }
+     const uint32_t esp = c->r[R_ESP];
+     const uint32_t caller = read_stack(esp, 0);
+     uint32_t args[kArgs];
+@@ -596,7 +620,8 @@
+     if (g_installed)
+         return;
+     const char *spec = recomp_env("TRACE_CALLS");
+-    if (!spec || !*spec)
++    const bool pace = strcmp(RECOMP_GAME_ID, "fable-tlc") == 0 && fable_pacing::trace();
++    if ((!spec || !*spec) && !pace)
+         return;
+     if (!RECOMP_CALL_HOOKS) {
+         fprintf(stderr, "[recomp] RECOMP_TRACE_CALLS ignored: this build has no call hooks "
+@@ -612,7 +637,13 @@
+             g_period_ns = (uint64_t)(seconds * 1e9);
+     }
+ 
+-    parse(spec);
++    if (pace) {
++        // Steam 41dc9109...: UpdateFromEventPackageSet calls this once per
++        // accepted server tick. The original timing calculation reads its rate at 0x01375550.
++        arm(nullptr, 0x00416670, "CMainGameComponent::ProcessEventPackage", nullptr, 0);
++        if (g_trace_count) g_traces[0].simulation = true;
++    }
++    if (spec && *spec) parse(spec);
+     if (!g_trace_count)
+         return;
+ 

@@ -1,0 +1,20 @@
+--- a/tools/library.py
++++ b/tools/library.py
+@@ -1489,6 +1489,8 @@
+         install_jobs.update_job(job_paths, journal, stage)
+         required = cfg.get("setup", {}).get("required_dirs", [])
+         validate_game(source, executable_relative, cfg["game"]["sha256"], required)
++        from verify_steam import verify
++        verify(source, cfg["dir"] / "steam-files.tsv", cfg)
+         for module in cfg["aux_modules"]:
+             image = source / selected["auxiliaryPaths"][module["name"]]
+             if not image.is_file() or hashlib.sha256(image.read_bytes()).hexdigest() != module["sha256"]:
+@@ -1562,7 +1564,7 @@
+                    "temporaryEnvironmentRoots": {key: value.relative_to(root).as_posix()
+                                                    for key, value in isolated_paths.items()}})
+         run([sys.executable, str(KIT / "tools/build.py"), "--game", game_id,
+-             "--build-root", str(build_root), "--regenerate", "--no-observe",
++             "--build-root", str(build_root), "--regenerate", "--no-observe", "--no-pcode",
+              "--target", "app"], log_path,
+             build_monitor={"root": staging, "volume": root,
+                            "baselineBytes": monitor_baseline}, env=isolated_env)

@@ -1,0 +1,142 @@
+--- a/host/audio/mixer.cpp
++++ b/host/audio/mixer.cpp
+@@ -1528,6 +1528,7 @@
+         }
+     }
+ 
++    const int channels = p->channels > 0 ? p->channels : 1;
+     Job job;
+     bool was_silent_loop = false;
+     {
+@@ -1535,7 +1536,7 @@
+         Channel *channel = channel_for(p->channel, true);
+         if (!channel)
+             return;
+-        channel->channels = p->channels == 2 ? 2 : 1;
++        channel->channels = channels;
+         channel->bits = p->bits == 8 ? 8 : 16;
+         channel->base_rate = (uint32_t)(p->sample_rate > 0 ? p->sample_rate : 22050);
+         channel->rate = host_audio_play_rate(channel->base_rate, channel->rate,
+@@ -1566,7 +1567,7 @@
+     }
+     host_capture_note_play(p->channel);
+     trace("play    ch %d  %u Hz %d ch %d bit  %u bytes from %u%s  peak %.3f", p->channel,
+-          (unsigned)(p->sample_rate ? p->sample_rate : 22050), p->channels == 2 ? 2 : 1,
++          (unsigned)(p->sample_rate ? p->sample_rate : 22050), channels,
+           p->bits == 8 ? 8 : 16, p->bytes, p->start_offset, p->loop ? "  looping" : "", peak);
+     perform(job);
+ }
+--- a/host/smoke_main.cpp
++++ b/host/smoke_main.cpp
+@@ -1438,7 +1438,7 @@
+     ++g_audio_plays;
+     if (!p || !p->pcm || !p->bytes)
+         return;
+-    int channels = p->channels == 2 ? 2 : 1;
++    int channels = p->channels > 0 ? p->channels : 1;
+     int bits = p->bits == 8 ? 8 : 16;
+     uint32_t frame = host_audio_frame_bytes(bits, channels);
+     if (!frame)
+--- a/dx/dsound.cpp
++++ b/dx/dsound.cpp
+@@ -2153,7 +2153,7 @@
+         com_ret(c, DSERR_INVALIDPARAM);
+         return;
+     }
+-    wr32(out, 2); // DSSPEAKER_STEREO
++    wr32(out, 4); // DSSPEAKER_STEREO
+     com_ret(c, DS_OK);
+ }
+ 
+--- a/dx/host_api.h
++++ b/dx/host_api.h
+@@ -188,7 +188,7 @@
+     const void *pcm;
+     uint32_t bytes;
+     int32_t sample_rate;
+-    int32_t channels; // 1 or 2
++    int32_t channels; // interleaved source channels
+     int32_t bits;     // 8 or 16
+     int32_t loop;
+     int32_t volume;        // hundredths of a dB, -10000..0
+--- a/host/audio.h
++++ b/host/audio.h
+@@ -31,10 +31,10 @@
+ // Play of a 44100 Hz buffer ends up running at half speed.
+ uint32_t host_audio_play_rate(uint32_t buffer_rate, uint32_t override_rate, int overridden);
+ 
+-// Bytes per sample frame for a format: 8- or 16-bit, mono or stereo.
++// Bytes per interleaved input frame for 8- or 16-bit PCM.
+ uint32_t host_audio_frame_bytes(int bits, int channels);
+ 
+-// Decodes raw PCM into float samples in -1..1, deinterleaved. `right` may be
++// Decodes raw PCM into normalized stereo, folding down standard 5.1. `right` may be
+ // null for a mono destination, in which case a stereo source is downmixed.
+ // 8-bit PCM is unsigned with 0x80 at silence, 16-bit is signed little-endian:
+ // both are what a WAV file holds and what the guest hands the shim.
+--- a/host/audio_math.cpp
++++ b/host/audio_math.cpp
+@@ -58,20 +58,23 @@
+         frames = max_frames;
+     const uint8_t *p = (const uint8_t *)pcm;
+     for (uint32_t i = 0; i < frames; ++i) {
+-        float s[2] = {0, 0};
+-        for (int c = 0; c < channels && c < 2; ++c) {
+-            if (bits == 8) {
+-                // Unsigned, silence at 0x80. 0x00 is -1 and 0xff is just under
+-                // +1, which is the asymmetry the format actually has.
+-                s[c] = ((float)p[i * frame + c] - 128.0f) / 128.0f;
+-            } else {
+-                const uint8_t *q = p + i * frame + c * 2;
+-                int16_t v = (int16_t)(uint16_t)(q[0] | (q[1] << 8));
+-                s[c] = (float)v / 32768.0f;
+-            }
++        const uint8_t *input = p + i * frame;
++        auto sample = [&](int c) {
++            if (bits == 8)
++                return ((float)input[c] - 128.0f) / 128.0f;
++            const uint8_t *q = input + c * 2;
++            return (float)(int16_t)(uint16_t)(q[0] | (q[1] << 8)) / 32768.0f;
++        };
++        float s[2] = {sample(0), channels == 1 ? sample(0) : sample(1)};
++        if (channels == 6) {
++            // Standard WAVE 5.1 order: FL, FR, FC, LFE, left surround, right surround.
++            // Reserve headroom for coherent full-scale sources. Omit LFE from stereo.
++            constexpr float surround = 0.70710678f;
++            constexpr float gain = 1.0f / (1.0f + 2.0f * surround);
++            float center = sample(2);
++            s[0] = gain * (s[0] + surround * (center + sample(4)));
++            s[1] = gain * (s[1] + surround * (center + sample(5)));
+         }
+-        if (channels == 1)
+-            s[1] = s[0];
+         if (right) {
+             left[i] = s[0];
+             right[i] = s[1];
+--- a/host/tests/host_tests.cpp
++++ b/host/tests/host_tests.cpp
+@@ -1273,6 +1273,24 @@
+     CHECK_EQ(host_audio_decode_pcm(mono8_silence, 64, 8, 1, ramp_l, nullptr, 64), 64);
+     for (int i = 0; i < 64; ++i)
+         CHECK_NEAR(ramp_l[i], 0.0, 1e-6);
++
++    // One impulse on each 5.1 channel tests the channel order, the stride,
++    // omission of LFE and headroom for coherent full-scale sources.
++    int16_t surround16[7][6] = {};
++    for (int c = 0; c < 6; ++c) {
++        surround16[c][c] = 16384;
++        surround16[6][c] = 32767;
++    }
++    float down_l[7], down_r[7];
++    CHECK_EQ(host_audio_frame_bytes(16, 6), 12u);
++    CHECK_EQ(host_audio_decode_pcm(surround16, sizeof surround16, 16, 6, down_l, down_r, 7), 7u);
++    const float front = 0.20710678f, folded = 0.14644661f;
++    const float expected_l[] = {front, 0, folded, 0, folded, 0, 32767.0f / 32768.0f};
++    const float expected_r[] = {0, front, folded, 0, 0, folded, 32767.0f / 32768.0f};
++    for (int i = 0; i < 7; ++i) {
++        CHECK_NEAR(down_l[i], expected_l[i], 1e-6);
++        CHECK_NEAR(down_r[i], expected_r[i], 1e-6);
++    }
+ 
+     // Downmix when the destination is mono.
+     CHECK_EQ(host_audio_decode_pcm(stereo16, 8, 16, 2, left, nullptr, 4), 2);

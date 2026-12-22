@@ -1,0 +1,1833 @@
+--- a/graphics/d3d8-wgpu/src/d3d9.rs
++++ b/graphics/d3d8-wgpu/src/d3d9.rs
+@@ -2453,7 +2453,9 @@
+         .state
+         .set_target_size(plan.present.width, plan.present.height);
+     device.state.clear_pipeline();
+-    device.draw.reset();
++    let same_device = plan.gpu.is_none() && device.d3d9_gpu.as_ref()
++        .is_some_and(|gpu| gpu.device == plan.d3d9_gpu.device);
++    device.draw.reset(same_device);
+     device.view_cache.borrow_mut().clear();
+     device.render_target_id = 0;
+     device.depth_target_id = 0;
+--- a/graphics/d3d8-wgpu/src/d3d9/draw.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw.rs
+@@ -26,6 +26,7 @@
+ use std::time::Instant;
+
+ mod fable_combat;
++mod fable_profile;
+ mod ffvs;
+ mod geometry;
+ mod lru;
+@@ -2222,6 +2223,7 @@
+     fable_warm: Option<crate::render::compile::Compiler>,
+     warmed: FastMap<u64, ()>,
+     lights: fable_combat::LightQueue,
++    profile: fable_profile::Profile,
+     specialization: uber::RecipeCache,
+     residual_reasons: FastMap<String, u64>,
+     interpreter_draws: u64,
+@@ -2267,6 +2269,7 @@
+         self.fable_warm = None;
+         self.warmed.clear();
+         self.lights = Default::default();
++        self.profile.reset();
+         self.memos.clear();
+         self.memo_capture.clear();
+         self.feedback_copies.clear();
+@@ -2377,10 +2380,26 @@
+         self.batch = DrawBatch::default();
+     }
+
+-    pub(crate) fn reset(&mut self) {
++    pub(crate) fn reset(&mut self, same_device: bool) {
++        // A logical D3D9 Reset replaces the targets, not the Metal device.
++        // Preserve only immutable, fully keyed pipeline objects. Discard all
++        // draw memos, views, geometry, state and bindings for the old targets.
++        let retained = (same_device && self.profile.enabled()).then(|| (
++            std::mem::take(&mut self.pipelines),
++            std::mem::take(&mut self.warmed),
++            self.fable_warm.take(),
++        ));
+         self.compiler = None;
+         self.residual_reasons.clear();
+         self.clear("device-reset");
++        if let Some((pipelines, warmed, worker)) = retained {
++            if trace_pipeline_misses() {
++                eprintln!("[fable-graphics] logical-reset frame={} retained={}", self.frame, pipelines.len());
++            }
++            self.pipelines = pipelines;
++            self.warmed = warmed;
++            self.fable_warm = worker;
++        }
+         self.discard_batch();
+         self.native_geometry_pool.clear();
+         self.native_layouts.clear();
+@@ -2652,9 +2671,7 @@
+             Ok(ready) => {
+                 for (recipe, compiled) in ready {
+                     if self.pipelines.get(&recipe.key()).is_none() {
+-                        if trace_pipeline_misses() {
+-                            self.warmed.insert(recipe.key().fingerprint(), ());
+-                        }
++                        self.warmed.insert(recipe.key().fingerprint(), ());
+                         self.cache_pipeline(recipe, compiled);
+                     }
+                 }
+@@ -2680,22 +2697,24 @@
+             }
+         }
+         let recipe_key = recipe.key();
+-        let pipeline = match self.pipelines.get(&recipe_key) {
+-            Some((compiled, _)) => {
+-                if !self.warmed.is_empty() && self.warmed.remove(&recipe_key.fingerprint()).is_some() {
+-                    eprintln!("[fable-warm] consumed frame={} recipe={:016x}", self.frame, recipe_key.fingerprint());
+-                }
+-                compiled.pipeline.clone()
+-            }
+-            None => {
+-                if trace_pipeline_misses() {
+-                    on_miss(self.frame, self.measured_draws, recipe.key().fingerprint());
+-                }
+-                if let Some(objects) = objects {
+-                    self.predict_fable(gpu, objects, &recipe, recipe.key().fingerprint());
+-                }
+-                self.compile_pipeline(gpu, key.clone(), recipe)?
+-            }
++        let id = recipe_key.fingerprint();
++        let cached = self.pipelines.get(&recipe_key).map(|(compiled, _)| compiled.pipeline.clone());
++        let first = cached.is_some() && !self.warmed.is_empty() && self.warmed.remove(&id).is_some();
++        if first && trace_pipeline_misses() {
++            eprintln!("[fable-warm] consumed frame={} recipe={id:016x}", self.frame);
++        }
++        if cached.is_none() && trace_pipeline_misses() {
++            on_miss(self.frame, self.measured_draws, id);
++        }
++        if first || cached.is_none() {
++            if let Some(objects) = objects {
++                self.predict_fable(gpu, objects, &recipe, id);
++                self.profile.remember(id, &recipe);
++            }
++        }
++        let pipeline = match cached {
++            Some(p) => p,
++            None => self.compile_pipeline(gpu, key.clone(), recipe)?,
+         };
+         self.pipeline_memo = Some((key, pipeline.clone()));
+         Ok(pipeline)
+@@ -3191,6 +3210,9 @@
+ ) -> Result<(), RenderError> {
+     let draw_started =
+         (trace_compilation() || stats::enabled() || FRAME_TRACE.get().is_some()).then(Instant::now);
++    if draw.frame >= draw.profile.next_frame {
++        draw.replay_profile(gpu, objects);
++    }
+     if let Some(compiler) = &mut draw.compiler {
+         let ready = compiler.publish(draw.frame)?;
+         if !ready.is_empty() {
+--- /dev/null
++++ b/graphics/d3d8-wgpu/src/d3d9/draw/fable_profile.rs
+@@ -0,0 +1,811 @@
++//! Rebuild observed state using the player's shader bank and live game objects.
++//! Hints never contain WGSL, executable code, host objects or paths.
++use super::*;
++use super::super::shader::D3d9Objects;
++use crate::shader::specialize::Variant;
++use std::collections::VecDeque;
++use std::io::{Read, Write};
++use std::path::{Path, PathBuf};
++use std::sync::mpsc;
++use wgpu::{BlendComponent, BlendFactor, BlendOperation, BlendState, CompareFunction, Face,
++    IndexFormat, PrimitiveTopology, StencilFaceState, StencilOperation, TextureFormat, VertexFormat};
++
++const LIMIT: usize = 256;
++// Preserve room in the 512-entry pipeline cache for live game state.
++const START_LIMIT: usize = 320;
++const PLAN_LIMIT: usize = 384;
++const _: () = assert!(presets::PRESETS.len() <= START_LIMIT);
++const WIDTH: usize = 160;
++const MAGIC: &[u8] = b"TLCHINT1";
++const FILENAME: &str = "Fable-graphics-v1.bin";
++const FORMATS: &[VertexFormat] = &[
++    VertexFormat::Float32, VertexFormat::Float32x2, VertexFormat::Float32x3,
++    VertexFormat::Float32x4, VertexFormat::Unorm8x4Bgra, VertexFormat::Sint16x2,
++    VertexFormat::Uint8x4, VertexFormat::Unorm8x4, VertexFormat::Sint16x4,
++];
++const FACTORS: &[BlendFactor] = &[
++    BlendFactor::Zero, BlendFactor::One, BlendFactor::Src, BlendFactor::OneMinusSrc,
++    BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, BlendFactor::DstAlpha,
++    BlendFactor::OneMinusDstAlpha, BlendFactor::Dst, BlendFactor::OneMinusDst,
++];
++const OPS: &[BlendOperation] = &[
++    BlendOperation::Add, BlendOperation::Subtract, BlendOperation::ReverseSubtract,
++    BlendOperation::Min, BlendOperation::Max,
++];
++const TESTS: &[CompareFunction] = &[
++    CompareFunction::Always, CompareFunction::LessEqual, CompareFunction::Less,
++    CompareFunction::Equal, CompareFunction::Greater, CompareFunction::GreaterEqual,
++    CompareFunction::NotEqual, CompareFunction::Never,
++];
++const STENCIL: &[StencilOperation] = &[
++    StencilOperation::Keep, StencilOperation::Zero, StencilOperation::Replace,
++];
++const PRIMS: &[PrimitiveTopology] = &[PrimitiveTopology::TriangleList, PrimitiveTopology::TriangleStrip];
++const INDICES: &[Option<IndexFormat>] = &[None, Some(IndexFormat::Uint16), Some(IndexFormat::Uint32)];
++const CULL: &[Option<Face>] = &[None, Some(Face::Front), Some(Face::Back)];
++const TARGETS: &[TextureFormat] = &[TextureFormat::Rgba8Unorm, TextureFormat::Bgra8Unorm];
++const DEPTH: &[TextureFormat] = &[TextureFormat::Depth24PlusStencil8, TextureFormat::Depth16Unorm];
++
++fn index<T: PartialEq>(choices: &[T], value: T) -> Option<u8> {
++    u8::try_from(choices.iter().position(|v| *v == value)?).ok()
++}
++
++struct Reader<'a>(&'a [u8]);
++impl Reader<'_> {
++    fn bytes<const N: usize>(&mut self) -> Option<[u8; N]> {
++        let (head, rest) = self.0.split_first_chunk()?;
++        self.0 = rest;
++        Some(*head)
++    }
++    fn byte(&mut self) -> Option<u8> { Some(self.bytes::<1>()?[0]) }
++    fn flag(&mut self) -> Option<bool> { self.pick(&[false, true]) }
++    fn pick<T: Copy>(&mut self, values: &[T]) -> Option<T> {
++        values.get(usize::from(self.byte()?)).copied()
++    }
++    fn settings(&mut self) -> Option<ProgramSettings> {
++        let mut word = || Some(u16::from_le_bytes(self.bytes()?));
++        Some(ProgramSettings {
++            variant: Variant {
++                unbound: word()?, cube: word()?, volume: word()?, projected: word()?,
++                depth: word()?, alpha: word()?,
++                raw_inputs: IntegerInputs { unsigned_byte4: word()?, signed_short2: word()? },
++            },
++            opaque_slots: word()?, flat_shading: self.flag()?, pixel_output: self.flag()?,
++        })
++    }
++    fn blend(&mut self) -> Option<BlendComponent> {
++        Some(BlendComponent {
++            src_factor: self.pick(FACTORS)?, dst_factor: self.pick(FACTORS)?, operation: self.pick(OPS)?,
++        })
++    }
++    fn descriptor(&mut self) -> Option<PipelineDescriptor> {
++        let format = self.pick(TARGETS)?;
++        let write_mask = wgpu::ColorWrites::from_bits(u32::from(self.byte()?))?;
++        let blend = if self.flag()? {
++            Some(BlendState { color: self.blend()?, alpha: self.blend()? })
++        } else { None };
++        let primitive = wgpu::PrimitiveState {
++            topology: self.pick(PRIMS)?, strip_index_format: self.pick(INDICES)?,
++            front_face: wgpu::FrontFace::Cw, cull_mode: self.pick(CULL)?, ..Default::default()
++        };
++        let depth = if self.flag()? {
++            let format = self.pick(DEPTH)?;
++            let depth_write_enabled = Some(self.flag()?);
++            let depth_compare = Some(self.pick(TESTS)?);
++            let face = StencilFaceState {
++                compare: self.pick(TESTS)?, fail_op: self.pick(STENCIL)?,
++                depth_fail_op: self.pick(STENCIL)?, pass_op: self.pick(STENCIL)?,
++            };
++            let stencil = wgpu::StencilState {
++                front: face, back: face, read_mask: u32::from_le_bytes(self.bytes()?),
++                write_mask: u32::from_le_bytes(self.bytes()?),
++            };
++            let bias = wgpu::DepthBiasState {
++                slope_scale: self.pick(&[0.0, 2.0])?, ..Default::default()
++            };
++            Some(wgpu::DepthStencilState {
++                format, depth_write_enabled, depth_compare, stencil, bias,
++            })
++        } else { None };
++        Some(PipelineDescriptor {
++            entry_points: ["vs_main", "ps_main"],
++            target: Some(wgpu::ColorTargetState { format, blend, write_mask }),
++            primitive, depth,
++            multisample: wgpu::MultisampleState { mask: u64::from(u32::MAX), ..Default::default() },
++        })
++    }
++    fn geometry(&mut self) -> Option<VertexLayouts> {
++        let mut buffers = VertexLayouts::new();
++        let count = self.byte()?;
++        if !(1..=4).contains(&count) { return None; }
++        let mut locations = 0u16;
++        for _ in 0..count {
++            let stride = u64::from(self.byte()?);
++            let n = self.byte()?;
++            if stride == 0 || stride % 4 != 0 || !(1..=16).contains(&n) { return None; }
++            let mut attributes = VertexAttributes::new();
++            for _ in 0..n {
++                let format = self.pick(FORMATS)?;
++                let offset = u32::from(self.byte()?);
++                let location = u32::from(self.byte()?);
++                let bit = 1u16.checked_shl(location)?;
++                if locations & bit != 0 || u64::from(offset) + format.size() > stride { return None; }
++                locations |= bit;
++                attributes.push(LayoutAttribute {format, offset, location});
++            }
++            buffers.push((stride, attributes));
++        }
++        Some(buffers)
++    }
++}
++
++fn encode_descriptor(out: &mut Vec<u8>, d: &PipelineDescriptor) -> Option<()> {
++    let t = d.target.as_ref()?;
++    out.extend([index(TARGETS, t.format)?, t.write_mask.bits() as u8, t.blend.is_some() as u8]);
++    if let Some(blend) = t.blend {
++        for b in [blend.color, blend.alpha] {
++            out.extend([index(FACTORS, b.src_factor)?, index(FACTORS, b.dst_factor)?, index(OPS, b.operation)?]);
++        }
++    }
++    out.extend([index(PRIMS, d.primitive.topology)?, index(INDICES, d.primitive.strip_index_format)?,
++        index(CULL, d.primitive.cull_mode)?, d.depth.is_some() as u8]);
++    if let Some(z) = &d.depth {
++        let face = z.stencil.front;
++        out.extend([index(DEPTH, z.format)?, z.depth_write_enabled? as u8, index(TESTS, z.depth_compare?)?,
++            index(TESTS, face.compare)?, index(STENCIL, face.fail_op)?,
++            index(STENCIL, face.depth_fail_op)?, index(STENCIL, face.pass_op)?]);
++        out.extend(z.stencil.read_mask.to_le_bytes());
++        out.extend(z.stencil.write_mask.to_le_bytes());
++        out.push(index(&[0.0, 2.0], z.bias.slope_scale)?);
++    }
++    Some(())
++}
++
++fn encode_geometry(out: &mut Vec<u8>, buffers: &VertexLayouts) -> Option<()> {
++    out.push(buffers.len().try_into().ok()?);
++    for (stride, attributes) in buffers {
++        out.extend([u8::try_from(*stride).ok()?, u8::try_from(attributes.len()).ok()?]);
++        for a in attributes {
++            out.extend([index(FORMATS, a.format)?, a.offset.try_into().ok()?, a.location.try_into().ok()?]);
++        }
++    }
++    Some(())
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++struct Hint([u8; WIDTH]);
++
++impl Hint {
++    fn id(&self) -> u64 { u64::from_le_bytes(self.0.first_chunk().copied().unwrap()) }
++    fn capture(id: u64, recipe: &PipelineRecipe) -> Option<Self> {
++        let mut bytes = Vec::with_capacity(WIDTH);
++        bytes.extend(id.to_le_bytes());
++        for shader in &recipe.shaders {
++            let ShaderRecipe::Program {key, settings, ..} = shader else { return None };
++            bytes.extend(key.bank_id().to_le_bytes());
++            let v = settings.variant;
++            for x in [v.unbound, v.cube, v.volume, v.projected, v.depth, v.alpha,
++                v.raw_inputs.unsigned_byte4, v.raw_inputs.signed_short2, settings.opaque_slots] {
++                bytes.extend(x.to_le_bytes());
++            }
++            bytes.extend([settings.flat_shading as u8, settings.pixel_output as u8]);
++        }
++        encode_descriptor(&mut bytes, &recipe.descriptor)?;
++        encode_geometry(&mut bytes, &recipe.interface.vertex_buffers)?;
++        if bytes.len() > WIDTH { return None; }
++        bytes.resize(WIDTH, 0);
++        Some(Self(bytes.try_into().ok()?))
++    }
++
++    #[cfg(test)]
++    fn restore(&self, objects: &D3d9Objects) -> Option<PipelineRecipe> {
++        self.resolve(objects, &Bank::default())
++    }
++
++    fn resolve(&self, objects: &D3d9Objects, archive: &Bank) -> Option<PipelineRecipe> {
++        let mut input = Reader(&self.0[8..]);
++        let mut counts = [0; 2];
++        let mut stage = |pixel: bool| {
++            let bank = u64::from_le_bytes(input.bytes()?);
++            let settings = input.settings()?;
++            let (key, program) = objects.shaders.values()
++                .find(|s| s.pixel == pixel && s.key.bank_id() == bank)
++                .map(|s| (&s.key, &s.program))
++                .or_else(|| archive.get(&bank)
++                    .filter(|s| s.program.pixel == pixel)
++                    .map(|s| (&s.key, &s.program)))?;
++            counts[usize::from(pixel)] = program.const_limit();
++            Some(ShaderRecipe::Program { key: key.clone(), program: Arc::clone(program), settings })
++        };
++        let shaders = [stage(false)?, stage(true)?];
++        let descriptor = input.descriptor()?;
++        let vertex_buffers = input.geometry()?;
++        let ShaderRecipe::Program { program, settings, .. } = &shaders[1] else { return None };
++        let variant = &settings.variant;
++        let slots = program.sampled_slots() & !variant.unbound;
++        let mut textures = [None; MAX_SAMPLERS];
++        for (i, t) in textures.iter_mut().enumerate() {
++            let bit = 1u16 << i;
++            if slots & bit == 0 { continue; }
++            // Shader model 1 carries the texture class in the active variant.
++            // Later models move it to the sampler declaration.
++            let kind = program.samplers.get(&(i as u32)).copied();
++            *t = Some(sampled_layout(variant.cube & bit != 0, variant.volume & bit != 0,
++                                     variant.depth & bit != 0, kind)?);
++        }
++        let bindings = LayoutKey::Draw {vs: counts[0], ps: counts[1], textures}.entries().into();
++        let recipe = PipelineRecipe {
++            shaders, interface: InterfaceKey { material: true, bindings, vertex_buffers }, descriptor,
++        };
++        (recipe.key().fingerprint() == self.id() && recipe.retained_bytes() <= 64 << 10).then_some(recipe)
++    }
++}
++
++fn sampled_layout(cube: bool, volume: bool, depth: bool, kind: Option<u32>) -> Option<TextureLayout> {
++    use wgpu::TextureViewDimension::{Cube, D2, D3};
++    let dimensional = match (cube, volume) {
++        (false, false) => D2,
++        (false, true) => D3,
++        (true, false) => Cube,
++        (true, true) => return None,
++    };
++    let dimension = match kind {
++        None => dimensional,
++        Some(2) => D2,
++        Some(3) => Cube,
++        Some(4) => D3,
++        _ => return None,
++    };
++    if (dimensional != D2 && dimensional != dimension) || (depth && dimension != D2) {
++        return None;
++    }
++    Some(TextureLayout { depth, filterable: true, dimension })
++}
++
++#[path = "fable_presets.rs"]
++mod presets;
++use crate::shader::program::Program;
++
++struct LocalProgram {
++    key: ProgramKey,
++    program: Arc<Program>,
++}
++type Bank = FastMap<u64, LocalProgram>;
++
++fn startup_hints() -> impl Iterator<Item = Hint> {
++    presets::PRESETS.iter().map(|&(id, [vs, ps, v, p, state, layout])| {
++        let mut bytes = [0; WIDTH];
++        bytes[..8].copy_from_slice(&id.to_le_bytes());
++        bytes[8..16].copy_from_slice(&presets::PROGRAMS[usize::from(vs)].0.to_le_bytes());
++        bytes[16..36].copy_from_slice(presets::SETTINGS[usize::from(v)]);
++        bytes[36..44].copy_from_slice(&presets::PROGRAMS[usize::from(ps)].0.to_le_bytes());
++        bytes[44..64].copy_from_slice(presets::SETTINGS[usize::from(p)]);
++        let state = presets::PASSES[usize::from(state)];
++        let layout = presets::VERTICES[usize::from(layout)];
++        let split = 64 + state.len();
++        bytes[64..split].copy_from_slice(state);
++        bytes[split..split + layout.len()].copy_from_slice(layout);
++        Hint(bytes)
++    })
++}
++
++type LegacyLower = extern "C" fn(*const u32, usize, *mut u32, usize) -> usize;
++static LOWER: std::sync::OnceLock<LegacyLower> = std::sync::OnceLock::new();
++
++// Installed by the native D3D9 adapter before device creation. No host
++// callback is required in stand-alone renderer tests or non-Fable clients.
++#[unsafe(no_mangle)]
++pub extern "C" fn fable_register_legacy_lowering(callback: LegacyLower) {
++    let _ = LOWER.set(callback);
++}
++
++fn expand_legacy(words: &[u32], lower: LegacyLower) -> Option<Arc<[u32]>> {
++    if !(2..=512).contains(&words.len()) { return None; }
++    let mut out = [0u32; 1024];
++    let n = lower(words.as_ptr(), words.len(), out.as_mut_ptr(), out.len());
++    if !(2..=out.len()).contains(&n) { return None; }
++    Some(Arc::from(&out[..n]))
++}
++
++fn local_program(data: &[u8], id: u64, offset: usize) -> Option<LocalProgram> {
++    use super::super::shader::{shader_word_count, MAX_SHADER_WORDS};
++    if offset == 0 { return None; }
++    let entry = data.get(offset..)?;
++    let len = u32::from_le_bytes(*entry.first_chunk()?) as usize;
++    if !(8..=4 * MAX_SHADER_WORDS).contains(&len) || len % 4 != 0 { return None; }
++    let bytes = entry.get(4..4 + len)?;
++    let mut code: Arc<[u32]> = bytes.chunks_exact(4)
++        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
++    let mut key = ProgramKey::new(code.clone());
++    if key.bank_id() != id {
++        // A lowered pixel program has a separate identity. Only accept an
++        // original archive entry at its own pinned offset and verify both IDs.
++        if !matches!(code[0], 0xffff0101 | 0xffff0104)
++            || !presets::PROGRAMS.iter().chain(presets::EXTRA_PROGRAMS)
++                .any(|&entry| entry == (key.bank_id(), offset)) { return None; }
++        code = expand_legacy(&code, *LOWER.get()?)?;
++        key = ProgramKey::new(code.clone());
++        if key.bank_id() != id { return None; }
++    }
++    let pixel = match code[0] >> 16 {
++        0xffff => true,
++        0xfffe => false,
++        _ => return None,
++    };
++    if shader_word_count(&code, pixel).ok()? != code.len() { return None; }
++    let program = Program::decode(&code, pixel).ok()?;
++    Some(LocalProgram { key, program: Arc::new(program) })
++}
++
++// Never trust the profile for offsets. The secondary index is consulted
++// only for the programs referenced by this launch's learned recipes.
++fn archive_entries(records: &VecDeque<Hint>) -> impl Iterator<Item = (u64, usize)> {
++    let mut extra = FastMap::default();
++    for hint in records.iter().skip(presets::PRESETS.len()) {
++        for at in [8, 36] {
++            let id = u64::from_le_bytes(hint.0[at..at + 8].try_into().unwrap());
++            extra.insert(id, ());
++        }
++    }
++    presets::PROGRAMS.iter().copied().chain(
++        presets::EXTRA_PROGRAMS.iter().copied().filter(move |(id, _)| extra.contains_key(id))
++    )
++}
++
++// Installed games run in Game Data. Side-by-side previews get the same
++// directory explicitly. Only the known archive layout is read speculatively.
++fn read_bank(records: &VecDeque<Hint>) -> Option<Bank> {
++    const SIZE: u64 = 453341;
++    let base = std::env::var_os("RECOMP_GAME_DIR").map(PathBuf::from)
++        .or_else(|| std::env::current_dir().ok())?;
++    let path = base.join("data/shaders/pc/shaders.big");
++    let meta = path.metadata().ok()?;
++    if !meta.is_file() || meta.len() != SIZE { return None; }
++    let mut data = Vec::new();
++    std::fs::File::open(path).ok()?.take(SIZE + 1).read_to_end(&mut data).ok()?;
++    if data.len() as u64 != SIZE || !data.starts_with(b"BIGBd\0\0\0") { return None; }
++    Some(archive_entries(records).filter_map(|(id, offset)| {
++        local_program(&data, id, offset).map(|p| (id, p))
++    }).collect())
++}
++
++struct Initial {
++    records: VecDeque<Hint>,
++    local_count: usize,
++    bank: Bank,
++}
++
++fn plan(rows: &VecDeque<Hint>) -> VecDeque<Hint> {
++    let mut records: VecDeque<_> = startup_hints().collect();
++    for hint in rows.iter().rev() {
++        if records.len() >= PLAN_LIMIT { break; }
++        if !records.iter().any(|r| r.id() == hint.id()) {
++            records.push_back(*hint);
++        }
++    }
++    records
++}
++
++// File access is isolated from both rendering and shader compilation. The
++// previous complete file remains available if a process exits while writing.
++fn read_profile(path: &Path) -> VecDeque<Hint> {
++    let mut buffer = Vec::new();
++    let maximum = MAGIC.len() + WIDTH * LIMIT;
++    if !path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() <= maximum as u64) {
++        return VecDeque::new();
++    }
++    let Ok(file) = std::fs::File::open(path) else { return VecDeque::new() };
++    if file.take(maximum as u64 + 1).read_to_end(&mut buffer).is_err()
++        || buffer.len() > maximum || !buffer.starts_with(MAGIC)
++        || (buffer.len() - MAGIC.len()) % WIDTH != 0
++    {
++        return VecDeque::new();
++    }
++    buffer[MAGIC.len()..].chunks_exact(WIDTH)
++        .filter_map(|row| row.try_into().ok().map(Hint)).collect()
++}
++
++fn write_profile(path: &Path, hints: &VecDeque<Hint>) -> std::io::Result<()> {
++    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++    if path.symlink_metadata().is_ok_and(|m| !m.is_file()) { return Ok(()); }
++    let seq = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    let temp = path.with_extension(format!("{}-{seq}.tmp", std::process::id()));
++    let mut output = std::fs::File::create_new(&temp)?;
++    let mut bytes = Vec::with_capacity(MAGIC.len() + WIDTH * hints.len());
++    bytes.extend(MAGIC);
++    for hint in hints { bytes.extend(hint.0); }
++    output.write_all(&bytes)?;
++    drop(output);
++    std::fs::rename(temp, path)
++}
++
++// A record beyond the active budget must regain priority if it is used.
++// Avoid rewriting small, unchanged profiles every launch.
++fn touch(rows: &mut VecDeque<Hint>, next: Hint) -> bool {
++    if rows.back() == Some(&next)
++        || (rows.len() <= PLAN_LIMIT - presets::PRESETS.len() && rows.contains(&next))
++    {
++        return false;
++    }
++    rows.retain(|r| r.id() != next.id());
++    if rows.len() == LIMIT { rows.pop_front(); }
++    rows.push_back(next);
++    true
++}
++
++struct Store {
++    initial: Option<mpsc::Receiver<Initial>>,
++    writer: mpsc::SyncSender<Hint>,
++}
++
++impl Store {
++    fn open(path: PathBuf) -> Option<Self> {
++        let (load, initial) = mpsc::channel();
++        let (writer, inbox) = mpsc::sync_channel::<Hint>(LIMIT);
++        std::thread::Builder::new().name("graphics-state-io".into()).spawn(move || {
++            use std::time::Duration;
++            let mut rows = read_profile(&path);
++            let builtins: FastMap<_, _> = startup_hints().map(|h| (h.id(), h)).collect();
++            rows.retain(|row| !builtins.contains_key(&row.id()));
++            let records = plan(&rows);
++            let bank = read_bank(&records).unwrap_or_default();
++            let initial = Initial { records, local_count: rows.len(), bank };
++            if load.send(initial).is_err() { return; }
++            let mut dirty = false;
++            loop {
++                match inbox.recv_timeout(Duration::from_millis(400)) {
++                    Ok(next) => {
++                        if !builtins.contains_key(&next.id()) { dirty |= touch(&mut rows, next); }
++                    }
++                    Err(reason) => {
++                        if dirty {
++                            if let Err(e) = write_profile(&path, &rows) {
++                                eprintln!("[fable-graphics] cache write skipped: {e}");
++                                break;
++                            }
++                            if trace_pipeline_misses() {
++                                eprintln!("[fable-graphics] saved records={}", rows.len());
++                            }
++                            dirty = false;
++                        }
++                        if reason == mpsc::RecvTimeoutError::Disconnected { break; }
++                    }
++                }
++            }
++        }).ok()?;
++        Some(Self { initial: Some(initial), writer })
++    }
++}
++
++#[derive(Default)]
++pub(super) struct Profile {
++    started: bool,
++    store: Option<Store>,
++    records: VecDeque<Hint>,
++    seen: FastMap<u64, ()>,
++    archive: Bank,
++    bank: u32,
++    budget: usize,
++    pub(super) next_frame: u64,
++}
++
++impl Profile {
++    pub(super) fn enabled(&self) -> bool {
++        self.store.is_some()
++    }
++
++    pub(super) fn reset(&mut self) {
++        self.seen.clear();
++        self.bank = 0;
++        self.budget = self.records.len();
++        self.next_frame = 0;
++    }
++
++    fn open(&mut self) {
++        self.started = true;
++        if std::env::var_os("FABLE_SHADER_CACHE").as_deref() == Some("0".as_ref()) { return; }
++        let Some(dir) = std::env::var_os("RECOMP_PROFILE_DIR") else { return };
++        let dir = PathBuf::from(dir);
++        if dir.is_absolute() {
++            self.store = Store::open(dir.join(FILENAME));
++        }
++    }
++
++    pub(super) fn remember(&mut self, id: u64, recipe: &PipelineRecipe) {
++        let Some(store) = &self.store else { return };
++        if self.seen.len() >= 2 * LIMIT || self.seen.insert(id, ()).is_some() { return; }
++        if let Some(hint) = Hint::capture(id, recipe) {
++            let _ = store.writer.try_send(hint);
++        }
++    }
++
++    fn next(&mut self, objects: &D3d9Objects, frame: u64) -> Option<(u64, PipelineRecipe)> {
++        self.next_frame = frame.saturating_add(1);
++        if !self.started { self.open(); }
++        let Some(store) = &mut self.store else {
++            self.next_frame = u64::MAX;
++            return None;
++        };
++        if let Some(initial) = &store.initial {
++            match initial.try_recv() {
++                Ok(data) => {
++                    if trace_pipeline_misses() {
++                        eprintln!("[fable-graphics] loaded records={} plan={} programs={} frame={frame}",
++                            data.local_count, data.records.len(), data.bank.len());
++                    }
++                    self.records = data.records;
++                    self.archive = data.bank;
++                }
++                Err(mpsc::TryRecvError::Empty) => return None,
++                Err(mpsc::TryRecvError::Disconnected) => {}
++            }
++            store.initial = None;
++            self.budget = self.records.len();
++        }
++        if self.records.is_empty() {
++            self.next_frame = u64::MAX;
++            return None;
++        }
++        if self.bank != objects.next_shader {
++            self.bank = objects.next_shader;
++            self.budget = self.records.len();
++        }
++        if objects.shaders.is_empty() && self.archive.is_empty() { return None; }
++        // Never wait on a program. Revisit unresolved entries only if the
++        // game has added shaders. At most four probes and one request per frame.
++        for _ in 0..self.budget.min(4) {
++            self.budget -= 1;
++            let hint = self.records.pop_front()?;
++            self.records.push_back(hint);
++            if self.seen.contains_key(&hint.id()) { continue; }
++            if let Some(recipe) = hint.resolve(objects, &self.archive) {
++                return Some((hint.id(), recipe));
++            }
++        }
++        None
++    }
++}
++
++impl D3d9DrawState {
++    pub(super) fn replay_profile(&mut self, gpu: &D3d9Gpu, objects: &D3d9Objects) {
++        self.profile.next_frame = self.frame.saturating_add(1);
++        if !uber::hybrid(gpu) {
++            self.profile.next_frame = u64::MAX;
++            return;
++        }
++        if self.fable_warm.as_ref().is_some_and(|worker| worker.has_pending_jobs()) { return; }
++        if let Some((id, recipe)) = self.profile.next(objects, self.frame) {
++            if self.pipelines.get(&recipe.key()).is_some() { return; }
++            if trace_pipeline_misses() {
++                eprintln!("[fable-graphics] replay frame={} recipe={id:016x}", self.frame);
++            }
++            self.enqueue_fable(gpu, recipe, id);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::d3d9::shader::ShaderRecord;
++
++    fn fixture() -> (D3d9Objects, PipelineRecipe) {
++        let mut objects = D3d9Objects::default();
++        let shaders = [false, true].map(|pixel| {
++            let code: Arc<[u32]> = [u32::from(pixel), 9, 47].into();
++            let key = ProgramKey::new(code.clone());
++            let mut program = crate::shader::program::Program::default();
++            program.pixel = pixel;
++            program.major = 2;
++            program.max_const = 8;
++            let program = Arc::new(program);
++            let interpreter = crate::shader::uber::lower(&program, key.clone());
++            let settings = ProgramSettings {
++                variant: Variant::default(), opaque_slots: 0, flat_shading: false, pixel_output: pixel,
++            };
++            objects.shaders.insert(objects.next_shader, ShaderRecord {
++                fable_projects: false, pixel, code, key: key.clone(), program: program.clone(),
++                interpreter, wgsl: String::new(),
++            });
++            objects.next_shader += 1;
++            ShaderRecipe::Program { key, program, settings }
++        });
++        let bindings = LayoutKey::Draw {vs: 8, ps: 8, textures: [None; MAX_SAMPLERS]}.entries().into();
++        let position = LayoutAttribute {format: VertexFormat::Float32x3, offset: 0, location: 0};
++        let vertex_buffers = smallvec![(16, smallvec![position])];
++        let interface = InterfaceKey { material: true, bindings, vertex_buffers };
++        let descriptor = PipelineDescriptor {
++            entry_points: ["vs_main", "ps_main"],
++            target: Some(wgpu::ColorTargetState {
++                format: TextureFormat::Rgba8Unorm, blend: Some(BlendState::ALPHA_BLENDING),
++                write_mask: wgpu::ColorWrites::ALL,
++            }),
++            primitive: wgpu::PrimitiveState { front_face: wgpu::FrontFace::Cw, ..Default::default() },
++            depth: Some(wgpu::DepthStencilState {
++                format: TextureFormat::Depth24PlusStencil8,
++                depth_write_enabled: Some(true), depth_compare: Some(CompareFunction::LessEqual),
++                stencil: Default::default(), bias: Default::default(),
++            }),
++            multisample: wgpu::MultisampleState { mask: u64::from(u32::MAX), ..Default::default() },
++        };
++        (objects, PipelineRecipe { shaders, interface, descriptor })
++    }
++
++    #[test]
++    fn exact_match_in_live_bank_only() {
++        let (mut objects, rec) = fixture();
++        let hint = Hint::capture(rec.key().fingerprint(), &rec).unwrap();
++        assert_eq!(hint.restore(&objects).unwrap().key(), rec.key());
++        let mut changed = hint;
++        changed.0[0] ^= 1;
++        assert!(changed.restore(&objects).is_none());
++        objects.shaders.clear();
++        assert!(hint.restore(&objects).is_none());
++        assert!(Hint([255; WIDTH]).restore(&objects).is_none());
++    }
++
++    #[test]
++    fn unsupported_and_corrupt_state_never_binds() {
++        let (objects, mut rec) = fixture();
++        rec.descriptor.depth.as_mut().unwrap().stencil.back.pass_op = StencilOperation::Zero;
++        let different = Hint::capture(rec.key().fingerprint(), &rec).unwrap();
++        assert!(different.restore(&objects).is_none());
++        rec.shaders[0] = ShaderRecipe::Source("unused".into());
++        assert!(Hint::capture(rec.key().fingerprint(), &rec).is_none());
++        for len in 0..WIDTH {
++            let data = [u8::MAX; WIDTH];
++            assert!(Reader(&data[..len]).geometry().is_none());
++            assert!(Reader(&data[..len]).descriptor().is_none());
++        }
++    }
++
++    #[test]
++    fn static_state_table_is_bounded_and_self_consistent() {
++        let rows: Vec<_> = startup_hints().collect();
++        assert!(!rows.is_empty() && rows.len() <= START_LIMIT);
++        let mut keys = std::collections::BTreeSet::new();
++        for row in rows {
++            assert!(keys.insert(row.id()));
++            let mut r = Reader(&row.0[8..]);
++            for _stage in 0..2 {
++                assert_ne!(u64::from_le_bytes(r.bytes().unwrap()), 0);
++                r.settings().unwrap();
++            }
++            r.descriptor().unwrap();
++            r.geometry().unwrap();
++            assert!(r.0.iter().all(|v| *v == 0));
++        }
++        assert!(local_program(&[], 0, usize::MAX).is_none());
++        assert!(local_program(&[255; 32], 0, 8).is_none());
++        assert!(local_program(&[0; 32], 0, 1).is_none());
++    }
++
++    #[test]
++    fn local_hints_cannot_displace_startup_state() {
++        let originals: Vec<_> = startup_hints().collect();
++        let mut rows = VecDeque::new();
++        for i in 0..LIMIT {
++            let mut item = Hint([0; WIDTH]);
++            item.0[..8].copy_from_slice(&(i as u64).to_le_bytes());
++            rows.push_back(item);
++        }
++        let mut stale = originals[0];
++        stale.0[48] ^= 1;
++        rows.push_back(stale);
++        let combined = plan(&rows);
++        assert_eq!(combined.len(), PLAN_LIMIT);
++        assert!(combined.iter().take(originals.len()).eq(&originals));
++        assert_eq!(combined[originals.len()].id(), (LIMIT - 1) as u64);
++        assert!(!combined.contains(&stale));
++    }
++
++    #[test]
++    fn volume_mist_and_declared_sampler_dimensions_match_live_bindings() {
++        use wgpu::TextureViewDimension::{Cube, D2, D3};
++        assert_eq!(sampled_layout(false, false, false, None).unwrap().dimension, D2);
++        assert_eq!(sampled_layout(false, true, false, None).unwrap().dimension, D3);
++        assert_eq!(sampled_layout(true, false, false, None).unwrap().dimension, Cube);
++        assert_eq!(sampled_layout(false, false, false, Some(4)).unwrap().dimension, D3);
++        assert_eq!(sampled_layout(false, false, false, Some(3)).unwrap().dimension, Cube);
++        assert!(sampled_layout(false, false, true, Some(2)).unwrap().depth);
++        assert!(sampled_layout(true, true, false, None).is_none());
++        assert!(sampled_layout(false, true, true, None).is_none());
++        assert!(sampled_layout(false, true, false, Some(3)).is_none());
++    }
++
++    #[test]
++    fn invalid_expansion_lengths_never_reach_the_decoder() {
++        extern "C" fn too_many(_: *const u32, _: usize, _: *mut u32, len: usize) -> usize {
++            len + 1
++        }
++        extern "C" fn rejected(_: *const u32, _: usize, _: *mut u32, _: usize) -> usize { 0 }
++        for input in [&[][..], &[1], &[1, 2], &[0; 513]] {
++            assert!(expand_legacy(input, too_many).is_none());
++            assert!(expand_legacy(input, rejected).is_none());
++        }
++    }
++
++    #[test]
++    fn learned_programs_use_only_the_supplemental_offsets_they_request() {
++        let mut records = plan(&VecDeque::new());
++        let count = presets::PROGRAMS.len();
++        assert_eq!(archive_entries(&records).count(), count);
++        let mut index = std::collections::BTreeSet::new();
++        for &(id, _) in presets::PROGRAMS.iter().chain(presets::EXTRA_PROGRAMS) {
++            assert!(index.insert(id));
++        }
++        let a = presets::EXTRA_PROGRAMS[0];
++        let b = presets::EXTRA_PROGRAMS[1];
++        assert!(a.1 != 0 && b.1 != 0);
++        let mut hint = Hint([0xff; WIDTH]);
++        hint.0[8..16].copy_from_slice(&a.0.to_le_bytes());
++        hint.0[36..44].copy_from_slice(&b.0.to_le_bytes());
++        records.extend([hint, hint]);
++        assert_eq!(archive_entries(&records).skip(count).collect::<Vec<_>>(), [a, b]);
++    }
++
++    #[test]
++    fn used_cold_record_enters_next_plan_once_without_evicting_a_builtin() {
++        let mut rows = VecDeque::new();
++        let entry = |id: u64| {
++            let mut item = Hint([0; WIDTH]);
++            item.0[..8].copy_from_slice(&id.to_le_bytes());
++            item
++        };
++        assert!(touch(&mut rows, entry(0)));
++        assert!(touch(&mut rows, entry(1)));
++        assert!(!touch(&mut rows, entry(0)));
++        for id in 2..LIMIT {
++            assert!(touch(&mut rows, entry(id as u64)));
++        }
++        assert!(!plan(&rows).contains(&entry(0)));
++        assert!(touch(&mut rows, entry(0)));
++        assert!(!touch(&mut rows, entry(0)));
++        assert_eq!(rows.len(), LIMIT);
++        assert_eq!(plan(&rows)[presets::PRESETS.len()], entry(0));
++        assert_eq!(rows.iter().filter(|r| r.id() == 0).count(), 1);
++        assert!(touch(&mut rows, entry(LIMIT as u64)));
++        assert_eq!(rows.len(), LIMIT);
++        assert!(!rows.contains(&entry(1)));
++    }
++
++    #[test]
++    fn local_stage_rebuild_needs_both_programs_and_matching_pixel_flags() {
++        let (objects, rec) = fixture();
++        let hint = Hint::capture(rec.key().fingerprint(), &rec).unwrap();
++        let mut bank: Bank = objects.shaders.values().map(|s| (s.key.bank_id(), LocalProgram {
++            key: s.key.clone(), program: s.program.clone(),
++        })).collect();
++        let empty = D3d9Objects::default();
++        assert_eq!(hint.resolve(&empty, &bank).unwrap().key(), rec.key());
++        bank.retain(|_, s| s.program.pixel);
++        assert!(hint.resolve(&empty, &bank).is_none());
++        assert!(hint.resolve(&objects, &bank).is_some());
++    }
++
++    #[test]
++    fn stored_state_has_bounded_rows_and_version() {
++        let (tx, rx) = mpsc::sync_channel(1);
++        let mut p = Profile { store: Some(Store { initial: None, writer: tx }), ..Default::default() };
++        let (_, recipe) = fixture();
++        let id = recipe.key().fingerprint();
++        p.remember(id, &recipe);
++        let hint = rx.try_recv().unwrap();
++        p.remember(id, &recipe);
++        assert!(rx.try_recv().is_err());
++        let path = std::env::temp_dir().join(format!("fable-hints-{}.test", std::process::id()));
++        let mut file = std::fs::File::create_new(&path).unwrap();
++        file.write_all(&[0; 8 + WIDTH]).unwrap();
++        drop(file);
++        assert!(read_profile(&path).is_empty());
++        write_profile(&path, &VecDeque::from([hint])).unwrap();
++        assert_eq!(read_profile(&path), [hint]);
++        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
++        file.set_len((MAGIC.len() + WIDTH - 1) as u64).unwrap();
++        assert!(read_profile(&path).is_empty());
++        file.set_len((MAGIC.len() + (LIMIT + 1) * WIDTH) as u64).unwrap();
++        assert!(read_profile(&path).is_empty());
++        drop(file);
++        std::fs::remove_file(path).unwrap();
++    }
++}
+--- /dev/null
++++ b/graphics/d3d8-wgpu/src/d3d9/draw/fable_presets.rs
+@@ -0,0 +1,857 @@
++//! Render state for the first visit. Only numeric identifiers and layout descriptions.
++//! Program offsets address the local Steam archive. Zero means wait for a live object.
++pub(super) const PROGRAMS: &[(u64, usize)] = &[
++    (0x4266bd69ca025714, 356244),
++    (0xd091eda577f34db9, 362912),
++    (0xc27471c3363cfcd5, 356560),
++    (0xc9c448cb50909dcf, 364528),
++    (0xbbf512f76b63d68d, 356712),
++    (0x9014562f16fe0a77, 364584),
++    (0xb8e5a6f0601f7cb8, 190456),
++    (0x211060266c3821ae, 362788),
++    (0x1cb0b23aaf12cb0d, 362852),
++    (0x76059e8803fce6c3, 327612),
++    (0xb452fb818f8f73f1, 40308),
++    (0xdd2ce5e0ad5cbf63, 362516),
++    (0xbaa4aad66b9b0ad9, 40736),
++    (0x68e943e634252832, 297636),
++    (0x530575b64f59bcdc, 359036),
++    (0x6f593db211594d8b, 204676),
++    (0x3288e695ef07be18, 360980),
++    (0xeedd9d46c784c881, 167900),
++    (0xba3f39f38d96fa99, 213788),
++    (0xee3c27e769cb4271, 359820),
++    (0xe3ff21cef09ca3c9, 202212),
++    (0x280abbd523d41123, 360612),
++    (0xeb782c27a6bf4561, 119788),
++    (0x362e3a67a3bbe614, 357392),
++    (0x16c9c74505b14bf5, 0),
++    (0x3b5778d790de3d9f, 202616),
++    (0xdedd581f3a8ec676, 360668),
++    (0x8fe7fc1e9f2ce630, 120164),
++    (0x78b3e1fe0f286b99, 123104),
++    (0xe14a9d39fdf6641e, 357652),
++    (0x55a3fd989ffcf490, 24468),
++    (0x5ecb1e74f8755b64, 362300),
++    (0x047ee7f403af7bcd, 29252),
++    (0xdc5849ad0a99084f, 361980),
++    (0x05cc2d0e7f495f7c, 800),
++    (0xa01e48b3d068b19a, 361560),
++    (0xab6c4913aa3c4f6a, 212),
++    (0xc89e497215781a7e, 357296),
++    (0xb431bb355612b39d, 44520),
++    (0xd74b0f357a2e0135, 361404),
++    (0x4efcd65426378268, 44240),
++    (0x5bdd6202d6c7f21a, 370180),
++    (0xde3655a12e9a72ef, 43868),
++    (0xc2f23566dc4a1b4f, 366596),
++    (0x5704017b3b8ad8a4, 44092),
++    (0xb5ee785d265e1d83, 370268),
++    (0x625625b39f3678b8, 43608),
++    (0xefcbbf2e03c61907, 366752),
++    (0xfc717d339f9a89fd, 172076),
++    (0x771ca752dd7b1c10, 359540),
++    (0xb48d16a809ef738c, 43148),
++    (0xe81b948712f43213, 365640),
++    (0x917fc612e8d2b45c, 43256),
++    (0x3dfd989b0dbb7147, 365772),
++    (0x7cd4bfcc26c6549c, 42960),
++    (0xc10351e5e529d656, 364840),
++    (0x122c56afa010407d, 364408),
++    (0x71329504e5a5dd2a, 0),
++    (0xa6bbef06ad37ceda, 25316),
++    (0xbcbaab5d5786b29d, 30304),
++    (0xf1636f778e1c6929, 168596),
++    (0x41e4b28373a0bf46, 56800),
++    (0xa3d646dc700cc2a9, 369484),
++    (0x887d391fa9bd1fae, 328832),
++    (0x2e9416efbdb343b9, 190976),
++    (0xd29b652ed762d3cd, 370300),
++    (0x1b0166deaa761d70, 365004),
++    (0xb7d2b2f2e132bf35, 42852),
++    (0xbb4de503c49cdad9, 369176),
++    (0xa483c52def340711, 57628),
++    (0xa1d93c370996b1b7, 42400),
++    (0xc2be50ed939ca788, 369000),
++    (0x4ee193d50457dfa0, 42212),
++    (0xd166d3c0296fe831, 368916),
++    (0xd614aa32f05cd847, 41976),
++    (0x5944f1a26c969100, 368644),
++    (0x5d8fe893ebb2313c, 122684),
++    (0xb13e959007e9acc0, 342908),
++    (0x5989b6c7b523d25e, 303396),
++    (0xad64217f5a52328f, 370340),
++    (0x90aae22de476b9b9, 369216),
++    (0xdc513f7cfc3f02f7, 298728),
++    (0x53ab1fc7520b0c46, 172816),
++    (0x3d33c050415296ff, 214616),
++    (0xd758d453f2900b3d, 99504),
++    (0x17ddfa5eb4b96a96, 368212),
++    (0x2a30482f0ba36e6b, 46124),
++    (0x9ccdb16339d92bab, 369544),
++    (0x307a2d38360351c3, 205424),
++    (0xc50dc280e1f30e91, 361168),
++    (0xfed578c479b2e1f7, 117040),
++    (0x21cf145d3127e39f, 357488),
++    (0x777d1c4bdaa17303, 45512),
++    (0x9259391f435d0ca9, 116588),
++    (0x75f0155a90a991cf, 369604),
++    (0x407f77954ce46a35, 350712),
++    (0x5fcdae6bce62d4c4, 370496),
++    (0xe279197d5b00b8de, 94588),
++    (0xadb712e007e1a853, 367268),
++    (0x9804f57bd34058f8, 367180),
++    (0xbf5046c8aada67dc, 120828),
++    (0x354411796de88e42, 26452),
++    (0x8f6dce9156d63121, 31644),
++    (0x848263499202bb2f, 354484),
++    (0x2e5b2ac57c8ed077, 61784),
++    (0xeff6b95eb3b02499, 54028),
++    (0xfc3d4ea220243214, 102808),
++    (0xf205ba966baae1e2, 368448),
++    (0x4047e358e1abffad, 60880),
++    (0x59b7db183157d56a, 96576),
++    (0x66d5c89af4ac3332, 367996),
++    (0xc38592cd6516dd3f, 1676),
++    (0xce7a5a526b9a2a00, 169580),
++    (0x3ba770b094212624, 344224),
++    (0x7b85688a4fe9c82c, 304532),
++    (0xa5ac4a7aeedc74e0, 192936),
++    (0x3cec84c0dfc470c2, 360372),
++    (0x295bc3f9bb749f1a, 360088),
++    (0x34c243cfed94096d, 117780),
++    (0x3cbed19afefbb8b0, 193260),
++    (0x902bf313afd0667c, 237444),
++    (0x699ba2915f6948dc, 215732),
++    (0x139d3ca2e4633e8b, 366424),
++    (0x3aa2a87bcdac6f00, 121652),
++    (0x28fe75b22ac4b935, 217008),
++    (0x06a2504917ab5960, 170724),
++    (0x75d4f8552c27bb3c, 64344),
++    (0xb41a13bdc7b3331e, 369304),
++    (0x817d1d43bdfa1aaf, 175032),
++    (0xf501bb3deabed426, 124680),
++    (0xb48f19babc86087e, 345828),
++    (0x0f05cc16e136a8f3, 300108),
++    (0xb887b24e425abdd0, 42116),
++    (0xec6bf588e5a9c300, 368744),
++    (0xef299698335c4ed1, 100976),
++    (0x1bae2b3bc54b6d9a, 368288),
++    (0x1e05c91d56bb7f16, 181780),
++    (0xfb9d65341ab6d245, 315848),
++    (0x197a1ecbc99219f6, 186384),
++    (0xb7d8731415c950f9, 180988),
++    (0x71a0ddd650938d7e, 35868),
++    (0xca65cbb934b6f1da, 317324),
++    (0xed015179f5e179f2, 187508),
++    (0xcf00f986946269f0, 182860),
++    (0xf8aca12f96d28ad0, 184100),
++    (0xdc001c63158ea6bb, 0),
++    (0x8d0d7fc42378e853, 37172),
++    (0x95f003deaa12cdd2, 191412),
++];
++
++// Additional local archive entries, opened only for learned states.
++pub(super) const EXTRA_PROGRAMS: &[(u64, usize)] = &[
++    (0x002745abaa842d2d, 264228),
++    (0x004714f22ded3537, 176428),
++    (0x0246596994905783, 123812),
++    (0x0280c354264cc487, 49720),
++    (0x048a011b3ddeff43, 132940),
++    (0x0493fcf46985c175, 110796),
++    (0x0495608394022959, 251636),
++    (0x054c18148def21e2, 165404),
++    (0x062b83da211e3ec2, 16),
++    (0x079c2af379fd55f5, 363656),
++    (0x07aa961c0d6fd7ae, 258392),
++    (0x07be015ef69f39ab, 318960),
++    (0x07d29a1cd5d577f2, 200748),
++    (0x08a54dc55770c13c, 194932),
++    (0x08beabfa25247e8a, 148560),
++    (0x09c31a712121af42, 259788),
++    (0x0a89cb5c6023b59c, 138716),
++    (0x0c6d8080876179f7, 206252),
++    (0x0cdae85a7b5501bc, 145532),
++    (0x0d03cbbd2dea6948, 68432),
++    (0x0d11eb8d1967a986, 271180),
++    (0x0db222ea79d18817, 332620),
++    (0x0e8e840edc921d55, 112660),
++    (0x11dc6487b77d39f7, 134564),
++    (0x12467a4af9115e91, 368212),
++    (0x12c69110d3aeaccc, 365212),
++    (0x14fcdbace6d0e072, 286436),
++    (0x1515c8a452149c65, 7404),
++    (0x170eefd1b2a44112, 290820),
++    (0x1ab184dd4b2073b1, 34852),
++    (0x1b1758bbd1864adc, 367180),
++    (0x1c187f7937657a83, 163724),
++    (0x1c4139af49e90a04, 92460),
++    (0x1dc04b9597b0cd2e, 126188),
++    (0x1e2169976d4f44bb, 54932),
++    (0x1eaf0dd65cadc24f, 370224),
++    (0x1ec08f9da02e959c, 294756),
++    (0x200193dd7336443f, 355120),
++    (0x21c515686e232392, 289156),
++    (0x23084011cbea1804, 366988),
++    (0x2328b1757e152462, 177220),
++    (0x237c78e60223415c, 246804),
++    (0x24b4a1572550b327, 255564),
++    (0x24bd15c6a1c335a9, 225436),
++    (0x25ff79722ae2fbfa, 347592),
++    (0x26507740883a0809, 27748),
++    (0x265a67753833fd4c, 126908),
++    (0x27f7ed0a98e2f602, 356908),
++    (0x2809035730f64505, 369796),
++    (0x2833d7c5c7c93fb9, 153008),
++    (0x28378dce17ff65e7, 195252),
++    (0x2a5ad08cdf841cd3, 135680),
++    (0x2b181816e3e3ad5c, 107328),
++    (0x2baba7ad24da67bd, 6052),
++    (0x2d6b9c92e8f561ce, 199412),
++    (0x2ec5ffc51d5789e8, 254052),
++    (0x301970bc1c94f112, 62960),
++    (0x3024e98e5acb3ec3, 331836),
++    (0x306aa612ae8c684a, 141244),
++    (0x32205e48feebba79, 361488),
++    (0x330faab1d35f805c, 162248),
++    (0x3324b945ed5ab98d, 102516),
++    (0x3469f3a88f09466f, 369680),
++    (0x34ba5292324810a1, 82404),
++    (0x353a9d15572cc46a, 336364),
++    (0x3763fa7b1a501af3, 212332),
++    (0x38c514c87d1ca0b3, 129544),
++    (0x39cd48669ba5246c, 363840),
++    (0x3ac2fc6523731259, 369912),
++    (0x3acb2a06dc6a5f69, 4860),
++    (0x3b0c76387b109067, 367708),
++    (0x3c9f3dc45f241237, 127788),
++    (0x3e4ba60ca6c77f4a, 313020),
++    (0x3e7be613bb6a61f6, 147348),
++    (0x3edc53a1475878d7, 146296),
++    (0x3f1ad3041c9ba7ab, 364220),
++    (0x4012f04300ec83e9, 192524),
++    (0x4029cb3648a91477, 360852),
++    (0x4112993ca27c067b, 192124),
++    (0x412f7fa1df2469df, 9784),
++    (0x4175cfa1279f6cae, 280228),
++    (0x41cc9c17fd679378, 367352),
++    (0x41d54768eba9e556, 257284),
++    (0x436597f7271876d6, 185548),
++    (0x4367b0a6d4ac7d78, 252700),
++    (0x43df3ebdcff16a63, 358552),
++    (0x48f3e04a2b87c615, 281432),
++    (0x49d55fd79dc918ab, 292692),
++    (0x49e2c365ed18c7f4, 206640),
++    (0x4a5227be4c062ae6, 207316),
++    (0x4c9419f4595b307b, 269936),
++    (0x4d675a4449abca6a, 21388),
++    (0x4f6eb198983099a4, 131616),
++    (0x4f9b98c33404854f, 209196),
++    (0x52eec87788df0efc, 8964),
++    (0x5376d468e9fb6d56, 358280),
++    (0x5503bd92d3b97cca, 51568),
++    (0x5584ed885954b1a9, 357984),
++    (0x55c3be425ef04dd1, 19124),
++    (0x57ffea6df4c827be, 218492),
++    (0x5846e4efde119bfd, 240628),
++    (0x589edcc58ef079da, 368448),
++    (0x59103a8471e91205, 159052),
++    (0x59c804bf49ff8b04, 364664),
++    (0x5f90b2724d4f36d3, 337652),
++    (0x6066b86407ae20f9, 362724),
++    (0x60ba98f656a61fb0, 106636),
++    (0x62b4e0b29a22d34a, 367136),
++    (0x62fbf550827017ae, 201760),
++    (0x646ebc79c8e63ba5, 219216),
++    (0x65b37eafb828e7ec, 90396),
++    (0x66f6d13b4d0d4570, 263108),
++    (0x67d95dccda545dd8, 366112),
++    (0x68a1ccb2be6dc223, 296092),
++    (0x6a0f1e71cc24ee7a, 222156),
++    (0x6a7c16838e434143, 351372),
++    (0x6cd255f78bfbe4c5, 340964),
++    (0x6e63ca3459032de1, 47104),
++    (0x6f884dd94e85a133, 193952),
++    (0x6fcf693f95d22e08, 224264),
++    (0x7012db587fd8f6d9, 141968),
++    (0x710aca1f42a8f1ab, 305956),
++    (0x73dcdd83a238f902, 43464),
++    (0x7468a1309df961d6, 242928),
++    (0x74df10323413c604, 358092),
++    (0x75b4251f4e723e41, 320804),
++    (0x76796be5c2b56d4b, 144152),
++    (0x7943ae06039dd087, 173844),
++    (0x79e8a203ced95c07, 323556),
++    (0x7a73abc305052591, 275356),
++    (0x7bbbefcb920a1898, 334924),
++    (0x7be470f8cf346459, 363216),
++    (0x7c4177e4d44322cd, 128876),
++    (0x7c5bb544d8d5924f, 38636),
++    (0x7d17e05108ea543f, 137716),
++    (0x7d8ea7f67795803b, 78604),
++    (0x7d9349581dbdb9b7, 88396),
++    (0x7e2b8520d1fbdbe3, 66084),
++    (0x7e8721b6b5351550, 307540),
++    (0x7ef5346c5e68ce4b, 199944),
++    (0x7f8fea829fe280a9, 179540),
++    (0x80b2fe092299dffa, 157588),
++    (0x8134c5fcf5cf3e0e, 245320),
++    (0x81bdd09274625c54, 15972),
++    (0x82572227df2c5068, 223380),
++    (0x827961793487be54, 301648),
++    (0x84c28dbca919fa10, 226768),
++    (0x85881c9593a01d35, 363720),
++    (0x85caba1cf61aa767, 12160),
++    (0x87403fb4ce66a7d2, 274196),
++    (0x885f7251179f28f1, 365408),
++    (0x8967348ce2509900, 191768),
++    (0x89fdb7724068beae, 125756),
++    (0x8d0bcd30374bfda9, 17444),
++    (0x8d43d689c47455f1, 84440),
++    (0x8d809cc9c9210e52, 357812),
++    (0x8d90b15022f6a32f, 360768),
++    (0x8dfa5fe9302c5c89, 370708),
++    (0x8ed0bb36a563eaeb, 2712),
++    (0x8ee009d231bb9025, 209996),
++    (0x8f031a3772cc1446, 164420),
++    (0x90688de40cedd9bf, 364744),
++    (0x9131b6d5a2c064d0, 333692),
++    (0x91db761b1953978e, 362576),
++    (0x922a3693cbf22d40, 103304),
++    (0x92d28bb5985e3de2, 339228),
++    (0x9395390c4741dfc4, 219716),
++    (0x944bb2a028b8a931, 370088),
++    (0x95006c8d2071546a, 166548),
++    (0x951051facf65b665, 363412),
++    (0x96ceb9a3bbf44dcb, 118680),
++    (0x96ef777efb80a897, 13636),
++    (0x97dabb8db3dd3e51, 314660),
++    (0x97faf197e40feaf8, 151796),
++    (0x981b0840243ebe8c, 363216),
++    (0x9828516b4dbee66a, 195940),
++    (0x98289676c636bf39, 293580),
++    (0x997272d7d88a8cd9, 363032),
++    (0x9aba6ca2c48861ed, 71596),
++    (0x9ac05bc14f177045, 191240),
++    (0x9cb583a3b625e9ea, 267204),
++    (0x9cc4db142efcd5bd, 248812),
++    (0x9e9fe11381563a90, 361628),
++    (0x9fbdfb53f5742a7d, 139876),
++    (0xa0221c8c7e3e880a, 278412),
++    (0xa0861acfad6c16cf, 50508),
++    (0xa0bf262c9c1e8633, 188792),
++    (0xa100ba43ce7bbecd, 14660),
++    (0xa178005dba170f43, 73192),
++    (0xa24c1c982c7f9b4b, 133608),
++    (0xa271723fc570accf, 159872),
++    (0xa2a2a86f08f80d12, 244044),
++    (0xa3e96a5b73d245ff, 20112),
++    (0xa5bd220dbeaebe01, 358280),
++    (0xa5e77ce51757ce2f, 60036),
++    (0xa71f47e519d75aae, 353816),
++    (0xa91185b89f21e3ee, 361704),
++    (0xab9dff27d2514cff, 142980),
++    (0xac49a5ff769e1636, 367996),
++    (0xac55ba052091ec46, 365924),
++    (0xac61bf136194042a, 44400),
++    (0xaca7ba4d03f9441f, 353632),
++    (0xace1db98d9078b95, 41224),
++    (0xad11cc44f072fe9f, 356396),
++    (0xad3d87c48aad9418, 357812),
++    (0xadafc08c6b8bd5c8, 365408),
++    (0xae76f7f1286e4f80, 109448),
++    (0xae9837e046652cb1, 250120),
++    (0xaed31aa93bde5471, 108308),
++    (0xb05f39b18265e22d, 309332),
++    (0xb1beb7bee704a1fa, 66828),
++    (0xb225107b8acf2961, 41704),
++    (0xb42d8656bc122226, 361800),
++    (0xb81a5e9b66de296d, 368288),
++    (0xb8404fe33d59aa8d, 33144),
++    (0xb88d75a2360638e6, 22824),
++    (0xb90d6dc4cab78737, 203156),
++    (0xb923e04a4d669251, 156332),
++    (0xb9461aff6f857d43, 58728),
++    (0xb94ed4e4dfcddf8e, 358676),
++    (0xb9aa501861d06ee9, 3956),
++    (0xba31f7c09b69f8eb, 331028),
++    (0xba431b0d4b80d556, 247664),
++    (0xbb60e9972a887053, 80432),
++    (0xbb820d00ffbd36d8, 367572),
++    (0xbe4089d722de47de, 49004),
++    (0xc06a50d782febbc8, 276804),
++    (0xc079df8bcd0ff3e4, 52836),
++    (0xc14df23a276d9da5, 53396),
++    (0xc20532eb9f55e37d, 154428),
++    (0xc372adc68e6156cd, 238260),
++    (0xc3788d71418ac9c7, 221140),
++    (0xc3d541f37397b210, 272584),
++    (0xc470ba24d9032192, 130500),
++    (0xc7d73c9db7e80e17, 367708),
++    (0xcabcfb595b8b9488, 111172),
++    (0xcbe33dc572d0c394, 325236),
++    (0xcd29a9286e72fe47, 284576),
++    (0xcd39249fea7c23f0, 358848),
++    (0xcda8d2d552fad0c9, 211084),
++    (0xcef6261a2ef8f933, 239364),
++    (0xd0c99b65749101b4, 137004),
++    (0xd32aec0a96fa4ae4, 56044),
++    (0xd3cb2cea82201564, 365352),
++    (0xd5362a1a0a04e41b, 149980),
++    (0xd5809cb5fb8c5ca9, 41408),
++    (0xd62d3fe9e5a66b74, 98480),
++    (0xd7fa7493e13edb1e, 327124),
++    (0xd837ba0b38da17e2, 242100),
++    (0xd871c24a8f2298a2, 362656),
++    (0xd9b4de051bac70af, 218940),
++    (0xdad33528a5ac8b74, 357032),
++    (0xdb52e2d6cc390e37, 355964),
++    (0xdb6bb19e2dd3b035, 354120),
++    (0xdd6266a50786372a, 178300),
++    (0xde55f44bb5942a5b, 367268),
++    (0xe023bc4bb9b2fbf2, 330232),
++    (0xe09fc20659a92306, 203876),
++    (0xe20a58e645bdaebe, 364024),
++    (0xe2a41b30a8593ae1, 265636),
++    (0xe30a4a4298e8ea09, 367464),
++    (0xe61b5d19d6c356f4, 48372),
++    (0xe7c18952aa87da8e, 76736),
++    (0xe8361ba2938be2e5, 352136),
++    (0xe930081cd40b6709, 111836),
++    (0xe9be3b4c8d6c8230, 64912),
++    (0xeee5f84104aa85ee, 155236),
++    (0xf0e9aca3c02feb29, 208152),
++    (0xf21b47cf1ed8ec96, 196916),
++    (0xf252eb621255d74a, 287652),
++    (0xf2e958542bfdb766, 364464),
++    (0xf32d5327d0f08c87, 364024),
++    (0xf38f2d8cef237384, 366304),
++    (0xf39b8dfb26b5d79e, 322036),
++    (0xf3a753a14510baa3, 74932),
++    (0xf47f624bfda21f1a, 190284),
++    (0xf4d151f2c60c3cf2, 370544),
++    (0xf4e8274d1d9b1d7c, 160980),
++    (0xf4e9841d1882dca3, 367572),
++    (0xf50f0d230a8c9dfd, 310316),
++    (0xf6acb6150c979bcb, 42680),
++    (0xf70bdf004d6f302a, 353124),
++    (0xf7595c68d2038d6a, 10892),
++    (0xf98715caec2dca11, 369260),
++    (0xfa1d1e8b02f8ced1, 282924),
++    (0xfa2e420105f26bed, 86540),
++    (0xfa8494c4bd9a75db, 311588),
++    (0xfb6237512f9f3b5f, 261344),
++    (0xfc135d02e9f796a3, 367464),
++    (0xfd2de1a02019d6cb, 349564),
++    (0xfde74548abb31bab, 150744),
++    (0xfef27db0eab7ff1d, 220284),
++    (0xff950836bb527c6a, 268980),
++];
++
++pub(super) const SETTINGS: &[&[u8]] = &[
++    &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++    &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
++    &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
++    &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0],
++    &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0],
++    &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
++    &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1],
++    &[0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
++    &[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
++    &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0],
++    &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0],
++    &[0, 0, 0, 0, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
++    &[4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
++];
++
++pub(super) const PASSES: &[&[u8]] = &[
++    &[0, 15, 1, 4, 5, 0, 4, 5, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++    &[0, 15, 1, 4, 5, 0, 4, 5, 0, 0, 0, 2, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++    &[1, 15, 0, 0, 0, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
++    &[1, 15, 0, 1, 1, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
++    &[0, 15, 0, 0, 0, 2, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++    &[0, 15, 1, 4, 0, 0, 4, 0, 0, 1, 1, 2, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++    &[0, 15, 0, 1, 1, 2, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++    &[0, 15, 0, 0, 0, 0, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++    &[0, 15, 1, 4, 1, 0, 4, 1, 0, 1, 1, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++    &[1, 15, 0, 0, 0, 2, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++    &[1, 15, 0, 1, 1, 2, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++    &[0, 15, 1, 4, 5, 0, 4, 5, 0, 0, 0, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++    &[0, 15, 1, 1, 1, 0, 1, 1, 0, 0, 0, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++    &[0, 15, 0, 0, 0, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++    &[0, 15, 1, 1, 5, 0, 1, 5, 0, 0, 0, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++    &[0, 15, 0, 1, 1, 2, 1, 0, 1, 1, 0, 0, 0, 2, 255, 255, 255, 255, 14, 0, 0, 0, 0],
++    &[0, 15, 0, 0, 0, 2, 1, 0, 1, 1, 0, 0, 0, 2, 255, 255, 255, 255, 14, 0, 0, 0, 0],
++    &[0, 0, 0, 0, 0, 2, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++    &[0, 0, 0, 1, 1, 2, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++    &[0, 15, 1, 4, 5, 0, 4, 5, 0, 1, 1, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++    &[0, 0, 0, 1, 1, 2, 1, 0, 1, 1, 0, 0, 0, 2, 255, 255, 255, 255, 14, 0, 0, 0, 0],
++    &[1, 15, 0, 0, 0, 0, 0],
++    &[0, 15, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++    &[0, 0, 0, 0, 0, 2, 1, 0, 1, 1, 0, 0, 0, 2, 255, 255, 255, 255, 14, 0, 0, 0, 0],
++    &[0, 15, 1, 1, 3, 0, 1, 5, 0, 0, 0, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++    &[0, 0, 1, 4, 5, 0, 4, 5, 0, 1, 1, 2, 1, 0, 0, 1, 0, 0, 0, 2, 255, 255, 255, 255, 4, 0, 0, 0, 0],
++    &[0, 0, 1, 4, 5, 0, 4, 5, 0, 0, 0, 2, 1, 0, 0, 1, 0, 0, 0, 2, 255, 255, 255, 255, 4, 0, 0, 0, 0],
++    &[1, 15, 0, 1, 1, 2, 0],
++    &[1, 15, 0, 0, 0, 2, 0],
++    &[0, 15, 1, 4, 5, 0, 4, 5, 0, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 1, 4, 0, 0, 0, 255, 255, 255, 255, 0],
++    &[0, 0, 0, 1, 1, 2, 1, 0, 0, 1, 0, 0, 0, 2, 255, 255, 255, 255, 4, 0, 0, 0, 0],
++    &[0, 0, 0, 0, 0, 2, 1, 0, 0, 1, 0, 0, 0, 2, 255, 255, 255, 255, 4, 0, 0, 0, 0],
++    &[1, 15, 1, 4, 5, 0, 4, 5, 0, 0, 0, 2, 0],
++    &[1, 15, 1, 1, 1, 0, 1, 1, 0, 0, 0, 2, 0],
++    &[1, 15, 1, 1, 1, 4, 1, 1, 4, 0, 0, 2, 0],
++    &[1, 15, 1, 1, 1, 4, 1, 1, 4, 1, 1, 2, 0],
++    &[0, 15, 1, 4, 5, 0, 4, 5, 0, 1, 1, 2, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++    &[0, 15, 1, 1, 3, 0, 1, 5, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++    &[0, 15, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++    &[0, 15, 1, 1, 3, 0, 1, 5, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++    &[1, 15, 1, 1, 5, 0, 1, 5, 0, 0, 0, 2, 0],
++    &[0, 15, 1, 4, 5, 0, 4, 5, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++    &[0, 15, 1, 4, 5, 0, 4, 5, 0, 1, 1, 2, 1, 0, 0, 1, 0, 0, 0, 2, 255, 255, 255, 255, 14, 0, 0, 0, 0],
++    &[0, 15, 0, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 2, 0, 0, 0, 255, 255, 255, 255, 0],
++    &[0, 15, 1, 4, 5, 0, 4, 5, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
++];
++
++pub(super) const VERTICES: &[&[u8]] = &[
++    &[1, 32, 3, 2, 0, 0, 4, 12, 1, 1, 16, 2],
++    &[1, 28, 3, 3, 0, 0, 4, 16, 1, 1, 20, 2],
++    &[1, 32, 3, 2, 0, 0, 2, 12, 1, 1, 24, 2],
++    &[1, 48, 3, 2, 0, 0, 2, 12, 1, 1, 24, 2],
++    &[1, 40, 5, 2, 0, 0, 4, 12, 1, 4, 16, 2, 2, 20, 3, 1, 32, 4],
++    &[1, 24, 4, 5, 0, 0, 0, 4, 1, 2, 8, 2, 4, 20, 3],
++    &[1, 36, 4, 2, 0, 0, 2, 12, 1, 1, 24, 2, 5, 32, 3],
++    &[1, 48, 4, 2, 0, 0, 2, 12, 1, 1, 24, 2, 3, 32, 3],
++    &[1, 16, 2, 2, 0, 0, 5, 12, 1],
++    &[1, 24, 3, 2, 0, 0, 4, 12, 1, 1, 16, 2],
++    &[1, 8, 2, 0, 0, 0, 5, 4, 1],
++    &[1, 56, 5, 2, 0, 0, 4, 12, 1, 4, 16, 2, 2, 20, 3, 1, 32, 4],
++    &[1, 56, 6, 2, 0, 0, 4, 12, 1, 4, 16, 2, 2, 20, 3, 1, 32, 4, 3, 40, 5],
++    &[1, 56, 5, 5, 0, 0, 0, 4, 1, 3, 8, 2, 3, 24, 3, 3, 40, 4],
++    &[1, 68, 7, 5, 0, 0, 0, 4, 1, 5, 8, 2, 1, 12, 3, 3, 20, 4, 3, 36, 5, 3, 52, 6],
++    &[1, 12, 1, 2, 0, 0],
++    &[1, 24, 3, 2, 0, 0, 1, 12, 1, 5, 20, 2],
++];
++
++// Complete key, vertex/pixel program IDs, settings, render state and geometry.
++pub(super) const PRESETS: &[(u64, [u8; 6])] = &[
++    (0x485378cac1b55681, [0, 1, 0, 1, 0, 0]),
++    (0x452aef0d23a76cd5, [2, 3, 0, 1, 1, 1]),
++    (0xebfa5f69afcb8b75, [4, 5, 0, 1, 1, 1]),
++    (0xb985b71bcb918d3b, [6, 7, 0, 1, 2, 2]),
++    (0xab27fad8fd2cbee6, [6, 7, 0, 1, 3, 2]),
++    (0xe1730a563e67f969, [6, 8, 0, 1, 2, 2]),
++    (0xce549ec78ede5e18, [6, 8, 0, 1, 3, 2]),
++    (0xef1b3eb4532ceb5b, [6, 7, 0, 1, 3, 3]),
++    (0x095690be4323466d, [6, 7, 0, 1, 2, 3]),
++    (0xf24f24beef5bc13c, [9, 8, 0, 1, 3, 4]),
++    (0xd4fb15fb69f4032f, [9, 7, 0, 1, 2, 4]),
++    (0xe9891fadfdc22665, [9, 7, 0, 1, 3, 4]),
++    (0x5de0af5e4ee6d225, [9, 8, 0, 1, 2, 4]),
++    (0x7f06047ad5a03392, [10, 11, 2, 1, 4, 5]),
++    (0xda82aed47de9bcdc, [12, 11, 2, 1, 5, 5]),
++    (0xbaa3c680689cdcf6, [13, 14, 0, 1, 4, 4]),
++    (0x40c5d7d7c5739382, [13, 14, 0, 1, 6, 4]),
++    (0x45d16dc0a29bb4de, [15, 16, 3, 1, 7, 6]),
++    (0x5f233ab3b6965a6f, [15, 16, 3, 1, 4, 6]),
++    (0x50bd75f3d35c5791, [17, 14, 0, 1, 4, 2]),
++    (0xa0a7f1c7f0172913, [17, 14, 0, 1, 6, 2]),
++    (0x9ca7c21409d29035, [18, 19, 0, 1, 6, 7]),
++    (0xd223f262968b9dcb, [18, 19, 0, 1, 4, 7]),
++    (0x6722ae186f17a79d, [20, 21, 3, 1, 4, 6]),
++    (0x2868735f45d81f2e, [22, 23, 0, 1, 4, 2]),
++    (0xbb221d33ca987d61, [22, 23, 0, 1, 6, 2]),
++    (0x5dd54f043dae9b44, [22, 23, 0, 1, 6, 3]),
++    (0x3bd81799c086e236, [24, 23, 0, 1, 6, 4]),
++    (0x800bb9b6454e52a5, [24, 23, 0, 1, 4, 4]),
++    (0x21a58043b9c3e72f, [20, 21, 3, 1, 7, 6]),
++    (0x016c3bc3cc997903, [22, 23, 0, 1, 4, 3]),
++    (0x4ea3ee005f71d50c, [25, 26, 3, 1, 7, 6]),
++    (0x977472be2904c24b, [25, 26, 3, 1, 4, 6]),
++    (0xcee562752f6f3e42, [27, 23, 0, 1, 4, 2]),
++    (0xd99274d216b57b0c, [27, 23, 0, 1, 6, 2]),
++    (0x1c4aa38f87ee53d9, [27, 23, 0, 1, 6, 3]),
++    (0xecea99315bcb0c4f, [28, 29, 0, 1, 6, 2]),
++    (0xa630f22a88622533, [27, 23, 0, 1, 4, 3]),
++    (0xdcc0c9974bbca2f2, [30, 31, 2, 1, 8, 5]),
++    (0x5013781ea3f6b19a, [32, 33, 2, 1, 8, 5]),
++    (0xea3e03170b6a4704, [34, 35, 2, 1, 8, 5]),
++    (0xfa50642a38f6c9a3, [36, 35, 2, 1, 8, 5]),
++    (0x580780a0a3052bc2, [22, 37, 0, 1, 9, 2]),
++    (0xe8a9dcfe13c9f689, [22, 37, 0, 1, 10, 2]),
++    (0x83dd76b517168f71, [22, 37, 0, 1, 10, 3]),
++    (0x06d320b2bf0d093d, [38, 39, 4, 1, 4, 8]),
++    (0xe4abd33b4c7728b7, [40, 41, 0, 1, 11, 9]),
++    (0x43a0e771a089c83f, [42, 43, 0, 1, 12, 9]),
++    (0x2d953a5e9f5ce55f, [44, 45, 0, 1, 13, 9]),
++    (0x75efb4a5a8864812, [46, 47, 0, 1, 14, 9]),
++    (0x995eece2abd22405, [48, 49, 0, 1, 15, 2]),
++    (0x9d6575d39a7937e0, [13, 14, 0, 1, 16, 4]),
++    (0xd239a2e77d453b09, [22, 23, 0, 1, 17, 2]),
++    (0x676b3ad75aa74b5a, [22, 23, 0, 1, 11, 2]),
++    (0x0e3bcf4298c74ba3, [22, 23, 0, 1, 18, 2]),
++    (0x825a893099c96c4e, [22, 23, 0, 1, 19, 2]),
++    (0xa787705fc971be6b, [22, 23, 0, 1, 17, 3]),
++    (0xccacab9aedb20f17, [22, 23, 0, 1, 11, 3]),
++    (0xdc59e02c6401d695, [24, 23, 0, 5, 17, 4]),
++    (0xa31eafcf87518c62, [24, 23, 0, 1, 11, 4]),
++    (0xfbe8c5211645e67b, [27, 23, 0, 1, 11, 2]),
++    (0x782dfa9632651b2d, [24, 23, 0, 5, 18, 4]),
++    (0xd79f49fa2db63f43, [24, 23, 0, 1, 19, 4]),
++    (0x9f413c58fa6c0db9, [22, 23, 0, 1, 18, 3]),
++    (0xf722dac5337b3c37, [17, 14, 0, 1, 11, 2]),
++    (0x353c67dff813f067, [24, 23, 0, 1, 20, 4]),
++    (0x9ce45b90624db407, [13, 14, 0, 1, 19, 4]),
++    (0x1f9005374449edac, [50, 51, 0, 6, 21, 9]),
++    (0x8d25a04669e935b3, [52, 53, 0, 1, 21, 9]),
++    (0xfc4c6a4e6651e6d7, [54, 55, 0, 1, 22, 9]),
++    (0x34a986a8b47f8bee, [0, 56, 0, 5, 0, 0]),
++    (0xa6d9a7004865ae96, [57, 23, 0, 1, 4, 4]),
++    (0xdd7da3a2b1d1c66f, [57, 23, 0, 1, 6, 4]),
++    (0x098b65f2eac69701, [58, 31, 2, 1, 8, 5]),
++    (0x65b2cc6585b1c7cd, [59, 33, 2, 1, 8, 5]),
++    (0xc4e509f73f0b32f2, [60, 14, 0, 1, 6, 2]),
++    (0xe368541647d2ff95, [17, 14, 0, 1, 23, 2]),
++    (0x9e74fad90a5289da, [57, 23, 0, 1, 11, 4]),
++    (0xef3b7a36496554bb, [24, 23, 0, 1, 17, 4]),
++    (0x0573f17e8ad30095, [61, 62, 4, 1, 24, 10]),
++    (0xe67bd4c673d0b848, [13, 14, 0, 1, 15, 4]),
++    (0x56ec648cf81d927e, [63, 45, 0, 1, 25, 4]),
++    (0x36992d0877aa4240, [63, 45, 0, 1, 26, 4]),
++    (0xbbc0e4310ad8db40, [64, 45, 0, 1, 25, 2]),
++    (0x934da5c1950f9ee7, [63, 65, 0, 5, 27, 4]),
++    (0xfccc47942d41091e, [63, 65, 0, 5, 28, 4]),
++    (0x25e1500f130618c1, [64, 65, 0, 1, 27, 2]),
++    (0xa4508e37d0a9af7a, [52, 66, 0, 1, 21, 9]),
++    (0xa467946c30326683, [67, 68, 0, 1, 29, 9]),
++    (0xc0ea7bc4c8e85a72, [63, 45, 0, 1, 30, 4]),
++    (0x1a5d0c23fd747965, [63, 45, 0, 1, 31, 4]),
++    (0x859a641621e59223, [64, 45, 0, 1, 30, 2]),
++    (0x3b90657d30e3f750, [61, 62, 4, 1, 12, 10]),
++    (0x53d006b6740d0291, [61, 62, 4, 1, 11, 10]),
++    (0xb6c48e1cc778ebfc, [69, 62, 4, 1, 11, 10]),
++    (0xe2dab78ad5e110e6, [70, 71, 0, 1, 28, 9]),
++    (0x0bcc0f4c4d119335, [72, 73, 0, 6, 32, 9]),
++    (0x039801bc12af7e04, [74, 75, 0, 1, 32, 9]),
++    (0xfe03ef16463fd3c2, [74, 75, 0, 1, 33, 9]),
++    (0xd2030d7eae8794f3, [74, 75, 0, 1, 28, 9]),
++    (0xad3c13a94484d85b, [10, 11, 2, 1, 6, 5]),
++    (0x25a59505332b3dce, [9, 7, 0, 1, 3, 11]),
++    (0x6d8d41e23bb9c7d8, [9, 7, 0, 1, 2, 11]),
++    (0xb7507ac537ed6793, [76, 29, 0, 1, 6, 2]),
++    (0x97d64da87d8bfb09, [77, 19, 0, 1, 15, 12]),
++    (0x43a9578db1b2aac6, [77, 19, 0, 1, 16, 12]),
++    (0xb4f4e822c204433a, [76, 29, 0, 1, 11, 2]),
++    (0xf5ddb1140d3aced4, [27, 23, 0, 1, 19, 2]),
++    (0x3c83cb739a763a6b, [22, 23, 0, 1, 19, 3]),
++    (0xd4469169226ce322, [17, 14, 0, 1, 19, 2]),
++    (0x784cdc6e50d9e2e4, [60, 14, 0, 1, 4, 2]),
++    (0xb4c9d58dc9263fb0, [57, 23, 0, 1, 19, 4]),
++    (0x7b3b26b2332d56a3, [24, 23, 0, 1, 18, 4]),
++    (0xe588158f68c2a3a3, [78, 49, 0, 1, 16, 4]),
++    (0x9eb54000855b5caf, [13, 14, 0, 1, 11, 4]),
++    (0xa431355cdeb725ad, [48, 49, 0, 1, 6, 2]),
++    (0xd1227ae9671ed391, [24, 23, 0, 1, 23, 4]),
++    (0x5a5be1929538b280, [63, 79, 0, 1, 34, 4]),
++    (0xb9e8db51db06cbad, [63, 80, 0, 1, 31, 4]),
++    (0x75c1de0286f50568, [64, 45, 0, 1, 31, 2]),
++    (0x544ef0e8dd0bc68b, [64, 65, 0, 1, 28, 2]),
++    (0x6e1fb95cdc8d5455, [64, 65, 0, 5, 28, 2]),
++    (0x21d6da6f0050fac4, [64, 45, 0, 1, 26, 2]),
++    (0x8d0c27ffc895a905, [81, 14, 0, 1, 6, 4]),
++    (0x133536f4f42a8885, [81, 14, 0, 1, 4, 4]),
++    (0x1c0213d5da396db2, [81, 14, 0, 1, 19, 4]),
++    (0x4b58a10b5da1bf91, [82, 49, 0, 1, 6, 2]),
++    (0xcd1c217c731e9974, [82, 49, 0, 1, 15, 2]),
++    (0x3c29f5e7f3fb9e63, [60, 14, 0, 1, 11, 2]),
++    (0xabcd4d17e805fdc8, [81, 14, 0, 1, 15, 4]),
++    (0x71cebf9ae1ae2778, [83, 19, 0, 1, 6, 7]),
++    (0x55598ff4c7585f75, [84, 85, 2, 1, 4, 13]),
++    (0x10c1e83a1b37253f, [81, 14, 0, 1, 16, 4]),
++    (0x59a3e5f83d88206d, [63, 79, 0, 1, 35, 4]),
++    (0x801141c52b910e30, [63, 80, 0, 1, 30, 4]),
++    (0x003fb5bc77f4c2f6, [81, 14, 0, 1, 11, 4]),
++    (0x2981ea36813624d3, [48, 49, 0, 1, 4, 2]),
++    (0x35d4fb17e760cf13, [76, 29, 0, 1, 4, 2]),
++    (0x2e6e1bb2960d8611, [28, 29, 0, 1, 11, 2]),
++    (0xa72dd94568095d7c, [83, 19, 0, 1, 4, 7]),
++    (0x04776fb146eabe78, [60, 14, 0, 1, 19, 2]),
++    (0x16946cc2567b2179, [17, 14, 0, 1, 16, 2]),
++    (0xe6123d45367d70e6, [86, 87, 3, 1, 11, 6]),
++    (0x4da91a9d3958d26c, [88, 89, 3, 1, 7, 6]),
++    (0xe23656eeff7cf87d, [60, 14, 0, 1, 16, 2]),
++    (0x20c31c4362a2b0f5, [90, 91, 0, 7, 6, 3]),
++    (0xb69e22651663de47, [90, 91, 0, 7, 4, 2]),
++    (0x0e0800a9e1963b96, [17, 14, 0, 1, 15, 2]),
++    (0x6f1099c8c63fb6cc, [92, 87, 3, 1, 11, 6]),
++    (0xbe24670e444d8c36, [48, 49, 0, 1, 16, 2]),
++    (0xcf98eecbb5339006, [93, 91, 0, 7, 4, 2]),
++    (0x3a228df5923bb98d, [93, 91, 0, 7, 6, 3]),
++    (0xb78ac9c56162c52f, [93, 91, 0, 7, 6, 2]),
++    (0x7bc0e711c997bb24, [27, 23, 0, 1, 11, 3]),
++    (0x40d976c89f261c20, [27, 23, 0, 1, 19, 3]),
++    (0x6c7867cdef264bcc, [48, 49, 0, 1, 11, 2]),
++    (0x7b4e8e2c34835a07, [82, 49, 0, 1, 4, 2]),
++    (0xc9d688fc478b3f6c, [24, 23, 0, 1, 19, 11]),
++    (0x2219aa544cbeb309, [86, 94, 3, 1, 12, 6]),
++    (0x974699456a79b4aa, [24, 23, 0, 1, 6, 11]),
++    (0x96e4a87ed33c87fc, [82, 49, 0, 1, 11, 2]),
++    (0xbdf63bda623e95f1, [82, 49, 0, 1, 16, 2]),
++    (0xfed1a07f1c3a513b, [60, 14, 0, 1, 15, 2]),
++    (0xcd4cdc1026e8bce6, [28, 29, 0, 1, 4, 2]),
++    (0xb988c4a67fb2273d, [77, 19, 0, 1, 6, 12]),
++    (0x73119620943dae0f, [95, 45, 0, 1, 30, 12]),
++    (0x7db09fd253c2d29e, [95, 96, 0, 8, 27, 12]),
++    (0xc2647a84fd8e3d2f, [95, 45, 0, 1, 25, 12]),
++    (0x75d0414bab702a9a, [84, 85, 2, 1, 1, 13]),
++    (0xb40b3a10ad559b74, [97, 98, 9, 1, 36, 14]),
++    (0x1d8fe8bf5b2a9427, [97, 99, 9, 1, 36, 14]),
++    (0x0997539b8846b8fa, [60, 14, 0, 1, 23, 2]),
++    (0xad757b200214e61e, [100, 23, 0, 1, 4, 2]),
++    (0x43dd1a5750462c89, [100, 23, 0, 1, 6, 2]),
++    (0x1ed6823293b6dd27, [101, 31, 2, 1, 8, 5]),
++    (0x16c3105a9f6087f7, [102, 33, 2, 1, 8, 5]),
++    (0x24f0424b09bbc998, [103, 62, 0, 1, 37, 9]),
++    (0x4ce90593cc00377c, [104, 62, 4, 1, 38, 10]),
++    (0xebec609b42a4f611, [105, 62, 4, 1, 39, 10]),
++    (0x2b0538219982de76, [24, 23, 0, 1, 18, 11]),
++    (0x0bf7c027f007f4b7, [64, 65, 0, 5, 27, 2]),
++    (0x984b09345a6114f5, [64, 79, 0, 1, 35, 2]),
++    (0x19fd42c3c55c1a52, [64, 79, 0, 5, 34, 2]),
++    (0xca34096238fdf40f, [64, 80, 0, 1, 30, 2]),
++    (0x2ee0072bbfff2ce7, [64, 80, 0, 5, 31, 2]),
++    (0xfef2dd5af4b3fda7, [64, 79, 0, 1, 34, 2]),
++    (0x8bc7d9aa6ee1d98f, [64, 80, 0, 1, 31, 2]),
++    (0x5b17f56f0c81d3ae, [17, 14, 0, 1, 17, 2]),
++    (0xccccf96260e1af16, [40, 41, 0, 1, 32, 9]),
++    (0x0ff3f5707381e8ea, [42, 43, 0, 1, 33, 9]),
++    (0xe5fd2e80d8345979, [44, 45, 0, 1, 28, 9]),
++    (0x61589aec57d03f03, [46, 47, 0, 1, 40, 9]),
++    (0x06e905e4053831f5, [106, 107, 0, 1, 6, 15]),
++    (0xfa8700f58f6f8301, [108, 62, 4, 1, 38, 10]),
++    (0xa0669311885c36f4, [106, 107, 0, 1, 4, 15]),
++    (0xb7ca9cdb5831cc8c, [106, 107, 0, 1, 1, 15]),
++    (0x303d9cef982998cb, [109, 110, 9, 1, 36, 14]),
++    (0xff3d3af5eb582cb8, [111, 35, 2, 1, 8, 5]),
++    (0x793504f5e8ab77dd, [100, 23, 0, 1, 6, 3]),
++    (0x89589bb7b3ce5c98, [90, 91, 0, 7, 6, 2]),
++    (0xc49053862773e520, [88, 89, 3, 1, 4, 6]),
++    (0xb293bb5b5f886158, [112, 14, 0, 1, 6, 2]),
++    (0x7dd49c360d1b4cca, [22, 23, 0, 1, 23, 2]),
++    (0xc00297f1248f1e9c, [113, 19, 0, 1, 15, 12]),
++    (0x5010bae6d44b1ac7, [113, 19, 0, 1, 16, 12]),
++    (0x1198c7ba7312494c, [114, 49, 0, 1, 16, 4]),
++    (0x8b600536e2e85ec1, [69, 62, 4, 1, 24, 10]),
++    (0xacb42eef75994ba5, [108, 62, 4, 1, 41, 10]),
++    (0xce5349a0b47f2a38, [115, 41, 0, 1, 11, 2]),
++    (0x809b3a2b8402fe70, [13, 116, 0, 1, 15, 4]),
++    (0x36c3e6017849ab07, [77, 117, 0, 1, 15, 12]),
++    (0x62c69f97b04f4964, [77, 117, 0, 1, 16, 12]),
++    (0xa5a05f39f2eab6f1, [13, 116, 0, 1, 16, 4]),
++    (0x4b15c1b2a4e66406, [13, 116, 0, 1, 19, 4]),
++    (0x0ee69d2f630f1a95, [17, 116, 0, 1, 23, 2]),
++    (0xc1f5594990943231, [17, 116, 0, 1, 11, 2]),
++    (0xf5051bde4b76d16a, [28, 29, 0, 1, 19, 2]),
++    (0x07fd2474158889ff, [76, 29, 0, 1, 19, 2]),
++    (0x0760557d70af90ba, [118, 91, 0, 7, 6, 3]),
++    (0x4e492cdf919ba205, [118, 91, 0, 7, 4, 2]),
++    (0xc145caa94c632cef, [48, 49, 0, 1, 19, 2]),
++    (0xee9d91ca47fceeff, [60, 14, 0, 1, 17, 2]),
++    (0x21eca2c38a6990f6, [81, 116, 0, 1, 15, 4]),
++    (0x1b417ea30c03745f, [113, 117, 0, 1, 15, 12]),
++    (0x7484270017f2f5e9, [113, 117, 0, 1, 16, 12]),
++    (0xef457bb4ab8cc110, [81, 116, 0, 1, 16, 4]),
++    (0x048b1d16bf7c1362, [81, 116, 0, 1, 19, 4]),
++    (0xf567c7e3b8b3a700, [60, 116, 0, 1, 23, 2]),
++    (0x5e86dcb237a31b2c, [60, 116, 0, 1, 11, 2]),
++    (0xe63440e1ec35af18, [104, 62, 4, 1, 41, 10]),
++    (0x68d79ff6796d77f3, [119, 41, 0, 1, 11, 2]),
++    (0xcab1fe40e2b3aa0a, [69, 62, 4, 1, 12, 10]),
++    (0x95bd55f2104fadcf, [92, 94, 3, 1, 12, 6]),
++    (0xdc8621e26c0e5c5a, [113, 117, 0, 1, 42, 12]),
++    (0x4e3fbdf57b79f536, [76, 29, 0, 1, 15, 2]),
++    (0x3949cfcf2e90fdff, [120, 29, 0, 1, 4, 4]),
++    (0x6e6dcd2fdc5d9db1, [78, 49, 0, 1, 4, 4]),
++    (0xa151f39615a6246f, [24, 23, 0, 5, 18, 11]),
++    (0xb405957482794f1d, [24, 23, 0, 5, 17, 11]),
++    (0x7adf46a88cbfaa21, [24, 23, 0, 1, 11, 11]),
++    (0xd01eac010131331f, [57, 23, 0, 1, 19, 11]),
++    (0xb46c91e37afc342c, [57, 23, 0, 1, 11, 11]),
++    (0xfbe005383220bde0, [24, 23, 0, 1, 4, 11]),
++    (0x08383aa0dfae24fa, [57, 23, 0, 1, 6, 11]),
++    (0x73cf5aa085d32d82, [57, 23, 0, 1, 4, 11]),
++    (0x0c0774b2fdfa30ad, [77, 19, 0, 1, 4, 12]),
++    (0x121352776da77acd, [95, 45, 0, 1, 31, 12]),
++    (0x9110e8221273c069, [95, 96, 0, 8, 28, 12]),
++    (0x6c52cc22ad9dd593, [95, 45, 0, 1, 26, 12]),
++    (0x7559ba4811312acf, [100, 23, 0, 1, 4, 3]),
++    (0xec8129425b66d344, [100, 23, 0, 1, 19, 2]),
++    (0xc1be9850f1e9df51, [112, 14, 0, 1, 4, 2]),
++    (0x964f3f409c6e678b, [121, 19, 0, 1, 4, 7]),
++    (0x85f2807343cf54b4, [67, 122, 0, 6, 43, 9]),
++    (0x7e1fa7bf332b77eb, [123, 23, 0, 1, 6, 3]),
++    (0x516f834747d60741, [123, 23, 0, 1, 4, 3]),
++    (0x699ed4b65b33ccc2, [6, 8, 0, 1, 2, 3]),
++    (0x500ed3b353b160d9, [124, 19, 0, 1, 6, 7]),
++    (0x1dd1a941b133264d, [124, 19, 0, 1, 4, 7]),
++    (0xdb8170e0d4bc8209, [125, 14, 0, 1, 4, 2]),
++    (0x49abd9bab6b823d8, [125, 14, 0, 1, 6, 2]),
++    (0x2ac23e6c2acef2d3, [123, 23, 0, 1, 4, 2]),
++    (0xf87f2e11a9e87452, [123, 23, 0, 1, 6, 2]),
++    (0xda172ee8d493f13f, [100, 23, 0, 1, 11, 2]),
++    (0xa919b59cd4c8a628, [125, 14, 0, 1, 11, 2]),
++    (0x894d6ffe1ba6156c, [123, 23, 0, 1, 11, 2]),
++    (0x8ed08332b6345704, [126, 127, 10, 11, 44, 16]),
++    (0x4a86de81959c1496, [18, 19, 0, 1, 11, 7]),
++    (0xbd4e74e87f49e342, [121, 19, 0, 1, 6, 7]),
++    (0xab12245b16a45cc5, [112, 14, 0, 1, 11, 2]),
++    (0xdcc2d0d2fe4eef1b, [112, 14, 0, 1, 23, 2]),
++    (0x3e276d9dea4d09a8, [128, 49, 0, 1, 4, 2]),
++    (0x6b5692ddf51325ce, [83, 19, 0, 1, 11, 7]),
++    (0xd5f80c7b77305362, [129, 29, 0, 1, 4, 2]),
++    (0xdbcda9d28576ce0a, [77, 117, 0, 1, 42, 12]),
++    (0x32bd2843a21e32cc, [17, 116, 0, 1, 16, 2]),
++    (0xd1368a8df4aaefbb, [130, 19, 0, 1, 6, 12]),
++    (0xae5f3a3cf3a42c65, [130, 19, 0, 1, 4, 12]),
++    (0x6b4c501a2afde1e5, [112, 14, 0, 1, 16, 2]),
++    (0x7773c2951796aafc, [112, 14, 0, 1, 19, 2]),
++    (0x3cd4918700075749, [130, 19, 0, 1, 15, 12]),
++    (0xcb6604815d66b055, [130, 19, 0, 1, 16, 12]),
++    (0x5398d0f5f0505602, [131, 14, 0, 1, 16, 4]),
++    (0x237f585a3dd9802b, [131, 14, 0, 1, 19, 4]),
++    (0x4862956da8e01801, [132, 133, 0, 1, 28, 9]),
++    (0xcb3c4ceac1448fe1, [132, 133, 0, 1, 33, 9]),
++    (0x893229bf9a7772fe, [134, 135, 2, 1, 4, 13]),
++    (0x59b5b5af84a22999, [106, 107, 0, 12, 6, 15]),
++    (0x02ea29af4df1430d, [22, 37, 0, 1, 9, 3]),
++    (0x5f25323345226725, [112, 14, 0, 1, 15, 2]),
++    (0x3600ad245e5ec138, [93, 91, 0, 7, 4, 3]),
++    (0x16bbb95ddee9264a, [100, 23, 0, 1, 19, 3]),
++    (0x79bb6a98f2efcd61, [90, 91, 0, 7, 4, 3]),
++    (0xbea2e992ac40c923, [100, 23, 0, 1, 11, 3]),
++    (0x0b4e489d9c985b08, [136, 14, 0, 1, 6, 2]),
++    (0x338fcd1fa6e3b808, [137, 14, 0, 1, 4, 4]),
++    (0xd74d1dc2c59ceebf, [138, 49, 0, 1, 4, 2]),
++    (0x24139ab35c74a9c2, [136, 14, 0, 1, 4, 2]),
++    (0xa22d860a91806208, [139, 14, 0, 1, 6, 2]),
++    (0xa98bbfb50fb7b34b, [140, 31, 2, 1, 8, 5]),
++    (0x5c4e621e2456a507, [136, 14, 0, 1, 11, 2]),
++    (0xa3be0f8efcc4913e, [141, 14, 0, 1, 4, 4]),
++    (0xd315e896c56fc0b7, [137, 14, 0, 1, 6, 4]),
++    (0xac73e909f15db387, [142, 49, 0, 1, 4, 2]),
++    (0xaa850591ee0b4b1e, [143, 14, 0, 1, 6, 2]),
++    (0xa6ebe33fa00aba85, [144, 14, 0, 1, 6, 2]),
++    (0x1060fb20e1e21801, [144, 14, 0, 1, 4, 2]),
++    (0x5141935332103457, [145, 23, 0, 1, 4, 4]),
++    (0xbe2c67eaeff2e4b8, [143, 14, 0, 1, 4, 2]),
++    (0xe067654c73d36ed8, [146, 31, 2, 1, 8, 5]),
++    (0xcf37a0dd5f3fe812, [143, 14, 0, 1, 16, 2]),
++    (0x835dc7ce7646255f, [137, 14, 0, 1, 15, 11]),
++    (0x64e078e0b390a528, [137, 14, 0, 1, 16, 11]),
++    (0x0157534e96fa1224, [137, 14, 0, 1, 16, 4]),
++    (0xd5a9d96c536e1278, [143, 14, 0, 1, 11, 2]),
++    (0x7d61c276317e4e16, [144, 14, 0, 1, 11, 2]),
++    (0xea0930aec1d5c3e5, [137, 14, 0, 1, 19, 4]),
++    (0x0d3c7aa1760b0fed, [145, 23, 0, 1, 6, 4]),
++    (0x0b2ea8f456e83f51, [145, 23, 0, 1, 19, 4]),
++    (0xabe538ba868fad08, [147, 1, 0, 1, 11, 3]),
++];
+--- a/dx/d3d9.cpp
++++ b/dx/d3d9.cpp
+@@ -6590,8 +6590,27 @@
+                           true, start, rust::Slice<const float>(values.data(), count * 4))));
+ }
+
++// The background compiler uses the same legacy instruction expansion as
++// Dev_CreatePixelShader. Neither the device nor guest memory is touched.
++extern "C" {
++using FableLegacyLower = size_t (*)(const uint32_t *, size_t, uint32_t *, size_t);
++void fable_register_legacy_lowering(FableLegacyLower);
++
++static size_t fable_expand_pixel_program(const uint32_t *words, size_t count,
++                                         uint32_t *output, size_t capacity) noexcept {
++    if (!words || !output || count < 2 || count > 512 || capacity > 1024)
++        return 0;
++    const auto result = fable_shader::lower(std::vector<uint32_t>(words, words + count));
++    if (result.original_words != count || result.code.empty() || result.code.size() > capacity)
++        return 0;
++    std::copy(result.code.begin(), result.code.end(), output);
++    return result.code.size();
++}
++}
++
+ // The DLL's one export. Not a COM method: the guest calls it directly.
+ void d3d9_Direct3DCreate9(X86 *c) {
++    fable_register_legacy_lowering(fable_expand_pixel_program);
+     ComObj *o = com_new(K_D3D9);
+     uint32_t view = o ? com_view(o, IF_D3D9) : 0;
+     if (!view) {

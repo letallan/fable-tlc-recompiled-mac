@@ -1,0 +1,10 @@
+format=recomp-code-map-v3
+status=complete
+program=ConfigDetect.dll
+executable_sha256=d5714938af8f9378557648b7701f0a704e569970a7afb4c33e6313a3c269eaf1
+language=x86:LE:32:default
+image_base=7d100000
+functions=545
+instructions=24399
+instruction_bytes=74122
+provenance=provisional-sweep

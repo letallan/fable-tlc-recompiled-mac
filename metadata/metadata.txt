@@ -1,0 +1,10 @@
+format=recomp-code-map-v3
+status=complete
+program=Fable.exe
+executable_sha256=41dc91090ae853715ac06d2e9fc96e5d545381d197ed55d624c642f34509ac10
+language=x86:LE:32:default
+image_base=00400000
+functions=56510
+instructions=3237709
+instruction_bytes=9861383
+provenance=ghidra-12.1.3

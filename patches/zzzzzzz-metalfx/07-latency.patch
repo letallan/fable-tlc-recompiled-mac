@@ -1,0 +1,27 @@
+--- a/host/present_thread.cpp
++++ b/host/present_thread.cpp
+@@ -131,6 +131,7 @@
+     bool duration_pacing = true;
+     unsigned faults = 0, logged_faults = 0;
+     double frame_period = 1.0 / 60, fake_now = 0, queued_flip = 0;
++    uint32_t full_pairs = 0;
+     void fault(unsigned bit, const char *reason) { // mutex held
+         if (logged_faults & bit)
+             return;
+@@ -2029,6 +2030,15 @@
+     const double blank = std::ceil(now / period) * period;
+     // Spend two refreshes per simulation frame only when both images
+     // are available. The caller yields through the existing guest scheduler.
+-    s->queued_flip = std::max(blank, previous + (pair ? 2 : intervals) * period);
++    // Drift a fraction of a refresh later when a previous image
++    // regularly waits in front of this one. Single-frame spikes do not
++    // change the schedule. Keep the queue available for genuine load spikes.
++    s->full_pairs = pair ? (s->full_pairs << 1) | (s->mailbox.size() >= 3 ? 1u : 0u) : 0;
++    double correction = 0;
++    if (pair && __builtin_popcount(s->full_pairs & 0xffu) >= 5) {
++        correction = period * .25;
++        s->full_pairs = 0;
++    }
++    s->queued_flip = std::max(blank, previous + (pair ? 2 : intervals) * period) + correction;
+     return previous > now ? previous - now : 0.0;
+ }

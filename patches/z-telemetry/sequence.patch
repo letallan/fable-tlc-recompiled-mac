@@ -1,0 +1,30 @@
+--- a/host/input_script_host.cpp
++++ b/host/input_script_host.cpp
+@@ -84,4 +84,27 @@
+ void host_input_script_tick(uint32_t presents) {
++    // Opt-in QA only. Wait for the previous input batch, including any
++    // held click, to finish. The controller publishes each file by rename.
++    static const std::string inbox = [] {
++        const char *path = os_getenv("FABLE_QA_INPUT_DIR");
++        return std::string(path ? path : "");
++    }();
++    static uint32_t last = 0, batch = 1;
++    if (enabled && !inbox.empty() && !boot_close_requested() && script.finished()) {
++        const uint32_t now = boot_guest_millis();
++        if (now - last >= 200) {
++            last = now;
++            std::ifstream file(inbox + "/" + std::to_string(batch) + ".txt", std::ios::binary);
++            if (file) {
++                std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
++                std::string error;
++                if (!script.parse(text.c_str(), error)) {
++                    fprintf(stderr, "input-script: batch %u: %s\\n", batch, error.c_str());
++                    enabled = false;
++                }
++                ++batch;
++            }
++        }
++    }
+     if (enabled && !boot_close_requested())
+         script.tick(boot_guest_millis(), presents, host_pinned_clock_step(), deliver);
+ }

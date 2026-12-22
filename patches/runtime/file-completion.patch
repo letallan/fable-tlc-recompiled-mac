@@ -1,0 +1,105 @@
+--- a/runtime/kernel32.cpp
++++ b/runtime/kernel32.cpp
+@@ -2336,8 +2336,9 @@
+ enum WaitKind : uint8_t { W_NONE, W_OBJECTS, W_CRITSEC };
+ 
+ struct GuestApc {
+-    uint32_t proc = 0;
+-    uint32_t param = 0;
++    uint32_t proc;
++    uint32_t args[3];
++    int count;
+ };
+ 
+ struct GuestThread {
+@@ -3433,18 +3434,15 @@
+ uint32_t deliver_pending_apcs(X86 *c, GuestThread *t) {
+     uint32_t delivered = 0;
+     for (;;) {
+-        uint32_t proc = 0, param = 0;
+         g_sched_m.lock();
+         if (t->apcs.empty()) {
+             g_sched_m.unlock();
+             break;
+         }
+-        proc = t->apcs.front().proc;
+-        param = t->apcs.front().param;
++        const GuestApc call = t->apcs.front();
+         t->apcs.erase(t->apcs.begin());
+         g_sched_m.unlock();
+-        uint32_t args[1] = {param};
+-        guest_call(c, proc, args, 1);
++        guest_call(c, call.proc, call.args, call.count);
+         ++delivered;
+     }
+     return delivered;
+@@ -3927,6 +3925,51 @@
+     set_eax(c, kernel32_create_guest_thread(c, arg(c, 2), arg(c, 3), arg(c, 4), arg(c, 5)));
+ }
+ 
++// Transfers finish while the submitting guest thread holds the scheduler baton.
++// Win32 delivers each completion only when that same thread enters an alertable wait.
++static void file_io_ex(X86 *c, bool write) {
++    HObj *file = handle_get(arg(c, 0), H_FILE);
++    uint32_t buffer = arg(c, 1), size = arg(c, 2), ov = arg(c, 3), proc = arg(c, 4);
++    if (!file || !file->overlapped || !ov || !gm_valid(ov, 20) || !proc ||
++        (size && (!buffer || !gm_valid(buffer, size)))) {
++        set_last_error(file ? 87 : ERROR_INVALID_HANDLE_);
++        set_eax(c, 0);
++        return;
++    }
++    if (write && !file_promote_for_write(file)) {
++        set_last_error(ERROR_ACCESS_DENIED_);
++        set_eax(c, 0);
++        return;
++    }
++    uint64_t offset = (uint64_t(rd32(ov + 12)) << 32) | rd32(ov + 8);
++    int64_t previous = os_fd_seek(file->fd, 0, OS_SEEK_CUR);
++    int64_t count = -1;
++    if (previous >= 0 && (offset <= INT64_MAX || (write && offset == UINT64_MAX))) {
++        int whence = offset == UINT64_MAX ? OS_SEEK_END : OS_SEEK_SET;
++        int64_t position = offset == UINT64_MAX ? 0 : (int64_t)offset;
++        if (os_fd_seek(file->fd, position, whence) >= 0)
++            count = write ? os_fd_write(file->fd, g_mem + buffer, size)
++                          : os_fd_read(file->fd, g_mem + buffer, size);
++        os_fd_seek(file->fd, previous, OS_SEEK_SET);
++    }
++    if (count < 0) {
++        set_last_error(ERROR_ACCESS_DENIED_);
++        set_eax(c, 0);
++        return;
++    }
++    bool eof = !write && size && !count;
++    wr32(ov, eof ? 0xc0000011u : 0u);
++    wr32(ov + 4, (uint32_t)count);
++    GuestThread *thread = cur_thread();
++    g_sched_m.lock();
++    thread->apcs.push_back(GuestApc{proc, {eof ? (uint32_t)ERROR_HANDLE_EOF_ : 0u, (uint32_t)count, ov}, 3});
++    g_sched_m.unlock();
++    set_eax(c, 1);
++}
++
++void k_ReadFileEx(X86 *c) { file_io_ex(c, false); }
++void k_WriteFileEx(X86 *c) { file_io_ex(c, true); }
++
+ void k_QueueUserAPC(X86 *c) {
+     uint32_t proc = arg(c, 1), param = arg(c, 2), h = arg(c, 0);
+     if (!proc) {
+@@ -3950,7 +3993,7 @@
+         return;
+     }
+     g_sched_m.lock();
+-    target->apcs.push_back(GuestApc{proc, param});
++    target->apcs.push_back(GuestApc{proc, {param}, 1});
+     g_sched_cv.notify_all();
+     g_sched_m.unlock();
+     set_eax(c, 1);
+@@ -5882,6 +5925,8 @@
+     // files
+     {"KERNEL32.dll", "CreateFileA", 7, k_CreateFileA},
+     {"KERNEL32.dll", "ReadFile", 5, k_ReadFile},
++    {"KERNEL32.dll", "ReadFileEx", 5, k_ReadFileEx},
++    {"KERNEL32.dll", "WriteFileEx", 5, k_WriteFileEx},
+     {"KERNEL32.dll", "WriteFile", 5, k_WriteFile},
+     {"KERNEL32.dll", "SetFilePointer", 4, k_SetFilePointer},
+     {"KERNEL32.dll", "GetFileInformationByHandle", 2, k_GetFileInformationByHandle},

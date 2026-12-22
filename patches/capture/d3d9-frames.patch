@@ -1,0 +1,83 @@
+--- a/host/present.cpp
++++ b/host/present.cpp
+@@ -42,6 +42,23 @@
+ void (*g_mode_cb)(int, int, int) = nullptr;
+ uint32_t g_present_count = 0;
+ 
++void dump_rgba(const uint8_t *rgba, int w, int h, uint32_t id) {
++    std::vector<uint8_t> rgb((size_t)w * (size_t)h * 3);
++    for (size_t i = 0, n = (size_t)w * (size_t)h; i < n; ++i) {
++        rgb[i * 3 + 0] = rgba[i * 4 + 0];
++        rgb[i * 3 + 1] = rgba[i * 4 + 1];
++        rgb[i * 3 + 2] = rgba[i * 4 + 2];
++    }
++    char path[1024];
++    snprintf(path, sizeof path, "%s/present_%05u.ppm", host_dump_dir(), id);
++    host_write_ppm(path, rgb.data(), w, h);
++}
++
++bool capture_frame(uint32_t id) {
++    const uint32_t every = host_dump_every();
++    return every && id % every == 0;
++}
++
+ double now_seconds() {
+     return (double)os_monotonic_ns() * 1e-9;
+ }
+@@ -178,8 +195,7 @@
+     // presenter. The settings page is composed separately in host UI space;
+     // baking it into this guest-sized copy would scale it a second time.
+     const bool stage = host_present_needs_legacy_pixels() != 0;
+-    const uint32_t every = host_dump_every();
+-    const bool dump = every && (g_present_count % every) == 0;
++    const bool dump = capture_frame(g_present_count);
+     // The layered compositor never consumes this compatibility copy. Keep
+     // explicit guest-surface dumps, while avoiding expansion/upload per frame.
+     if (!stage && !dump)
+@@ -195,17 +211,8 @@
+ 
+     // What the window is about to show, straight out of the surface, before
+     // any scaling or gamma the drawable applies.
+-    if (dump) {
+-        std::vector<uint8_t> rgb((size_t)w * (size_t)h * 3);
+-        for (size_t i = 0, n = (size_t)w * (size_t)h; i < n; ++i) {
+-            rgb[i * 3 + 0] = g_staged.rgba[i * 4 + 0];
+-            rgb[i * 3 + 1] = g_staged.rgba[i * 4 + 1];
+-            rgb[i * 3 + 2] = g_staged.rgba[i * 4 + 2];
+-        }
+-        char path[1024];
+-        snprintf(path, sizeof path, "%s/present_%05u.ppm", host_dump_dir(), g_present_count);
+-        host_write_ppm(path, rgb.data(), w, h);
+-    }
++    if (dump)
++        dump_rgba(g_staged.rgba.data(), w, h, g_present_count);
+ 
+     // Copy into this frame's private target. Only the shim's seal callback
+     // makes it eligible for the worker; a present callback alone is no seal.
+@@ -258,6 +265,8 @@
+         ++g_present_count;
+     }
+     host_page_overlay(nullptr, w, h, 32, w * 4, nullptr);
++    if (capture_frame(g_present_count))
++        dump_rgba(rgba.data(), w, h, g_present_count);
+     if (viewport)
+         host_present_stage_rgba_viewport(rgba.data(), w, h, origin_x, origin_y, style);
+     else
+@@ -291,6 +300,8 @@
+         ++g_present_count;
+     }
+     host_page_overlay(nullptr, w, h, 32, w * 4, nullptr);
++    if (capture_frame(g_present_count))
++        dump_rgba(rgba, w, h, g_present_count);
+     host_present_stage_rgba(rgba, w, h);
+     host_present_seal_window();
+ }
+@@ -300,7 +311,7 @@
+                                 std::shared_ptr<void> lease) {
+     gpu::Device *device = host_present_device();
+     if (!native_texture || !lease || !ready || w <= 0 || h <= 0 || !host_present_gpu_ready() ||
+-        !device || host_dump_every())
++        !device || capture_frame(g_present_count + 1))
+         return 0;
+     auto pending = std::make_shared<PendingNativeTexture>();
+     pending->device = device;

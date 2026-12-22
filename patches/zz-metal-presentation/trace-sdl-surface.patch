@@ -1,0 +1,56 @@
+--- a/host/gpu/fable_pacing_layer.h
++++ b/host/gpu/fable_pacing_layer.h
+@@ -4,17 +4,13 @@
+ #import <QuartzCore/CAMetalLayer.h>
+ #include "fable_pacing.h"
+ 
+-@interface FablePacingLayer : CAMetalLayer
+-@end
+-
+-@implementation FablePacingLayer
+-- (id<CAMetalDrawable>)nextDrawable {
+-    id<CAMetalDrawable> drawable = [super nextDrawable];
+-    if (!drawable) return nil;
++extern "C" void recomp_set_metal_drawable_trace(void (*)(const void *));
++static void fable_observe_drawable(const void *opaque) {
++    id<CAMetalDrawable> drawable = (__bridge id<CAMetalDrawable>)opaque;
+     const auto frame = fable_pacing::current;
+     const NSInteger width = drawable.texture.width, height = drawable.texture.height;
+-    const BOOL sync = self.displaySyncEnabled;
+-    NSString *deviceName = self.device.name;
++    const BOOL sync = drawable.layer.displaySyncEnabled;
++    NSString *deviceName = drawable.texture.device.name;
+     [drawable addPresentedHandler:^(id<MTLDrawable> displayed) {
+         FILE *out = fable_pacing::trace();
+         // dropped drawables report 0. Keep them distinguishable from physical presents.
+@@ -27,17 +23,8 @@
+                      frame.render_w, frame.render_h, frame.source);
+         fable_pacing::flush_periodically(out);
+     }];
+-    return drawable;
+ }
+-@end
+ 
+-static CAMetalLayer *fable_traced_surface(CAMetalLayer *parent) {
+-    if (!fable_pacing::trace()) return parent;
+-    FablePacingLayer *layer = [FablePacingLayer layer];
+-    layer.frame = parent.bounds;
+-    layer.contentsScale = parent.contentsScale;
+-    layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+-    layer.drawableSize = parent.drawableSize;
+-    [parent addSublayer:layer];
+-    return layer;
++static void fable_observe_surface() {
++    if (fable_pacing::trace()) recomp_set_metal_drawable_trace(fable_observe_drawable);
+ }
+--- a/host/gpu/wgpu_surface.mm
++++ b/host/gpu/wgpu_surface.mm
+@@ -109,7 +109,7 @@
+         return nullptr;
+     }
+ #if TARGET_OS_OSX
+-    surface = (__bridge void *)fable_traced_surface((__bridge CAMetalLayer *)surface);
++    fable_observe_surface();
+ #endif
+     std::lock_guard lock(surface_mutex);
+     WindowSurface entry{};

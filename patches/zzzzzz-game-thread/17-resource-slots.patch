@@ -1,0 +1,196 @@
+--- a/dx/com.h
++++ b/dx/com.h
+@@ -5,7 +5,7 @@
+ //
+ //     +0   uint32  lpVtbl     guest address of the interface's vtable
+ //     +4   uint32  magic      COM_MAGIC, so a stray pointer is caught
+-//     +8   uint32  obj        index of the host-side ComObj
++//     +8   uint32  obj        validated handle of the host-side ComObj
+ //     +12  uint32  iface      which ComIface this view is
+ //
+ // The vtable is a second guest allocation of one dword per slot, each holding
+@@ -590,14 +590,23 @@
+ extern uint32_t g_com_count;
+ [[gnu::cold]] ComObj *com_this_bad_magic(uint32_t addr);
+
++// Keep the initial 1-based IDs for ordinary objects. Reissued D3D9
++// resources use 01gggggg gggggggg ssssssss ssssssss (generation, slot).
++// Compare the entire handle, including on an old untagged lookup: cached
++// level IDs must never start naming a different surface after Release.
++constexpr uint32_t COM_REISSUED = 0x40000000u;
++constexpr uint32_t COM_SLOT_MASK = 0xffffu;
++inline uint32_t com_slot(uint32_t id) {
++    return id & COM_REISSUED ? id & COM_SLOT_MASK : id - 1u;
++}
+ inline ComObj *com_get(uint32_t id) {
+-    if (!id || id > g_com_count)
++    const uint32_t slot = com_slot(id);
++    if (slot >= g_com_count)
+         return nullptr;
+-    ComObj *o = g_com_table[id - 1];
+-    return o->alive ? o : nullptr;
+-}
+-// Every object in creation order, including dead ones; the object with id n is
+-// at index n - 1. Prefer this over com_get when walking the whole table.
++    ComObj *o = g_com_table[slot];
++    return o->alive && o->id == id ? o : nullptr;
++}
++// Every allocated slot, including inactive ones. Use com_get for an ID.
+ std::deque<ComObj> &com_objects();
+ // The object a guest interface pointer refers to, or null when `addr` is not
+ // one of ours. `want` may be IF_NONE to accept any interface.
+--- a/dx/com.cpp
++++ b/dx/com.cpp
+@@ -76,6 +76,24 @@
+     return *v;
+ }
+
++// Only these high-churn resources are recycled. Views on a texture may
++// survive through a device binding, so a slot becomes available only after
++// the last internal reference, backend unregister and guest view cleanup.
++// The guest scheduler serializes these operations just like table().
++std::vector<ComObj *> *resource_slots(ComKind kind) {
++    switch (kind) {
++    case K_D3D9SURFACE:
++    case K_D3D9TEXTURE:
++    case K_D3D9VB:
++    case K_D3D9IB: {
++        static std::vector<ComObj *> available[COM_KIND_LIMIT];
++        return &available[kind];
++    }
++    default:
++        return nullptr;
++    }
++}
++
+ void publish_table() {
+     g_com_table = table().data();
+     g_com_count = (uint32_t)table().size();
+@@ -88,6 +106,8 @@
+ // ---------------------------------------------------------------------------
+ void com_reset() {
+     oleaut32_reset();
++    for (auto k : {K_D3D9SURFACE, K_D3D9TEXTURE, K_D3D9VB, K_D3D9IB})
++        resource_slots(k)->clear();
+     objects().clear();
+     table().clear();
+     publish_table();
+@@ -100,15 +120,26 @@
+ }
+
+ ComObj *com_new(ComKind kind) {
+-    objects().emplace_back();
+-    ComObj &o = objects().back();
+-    o.id = (uint32_t)objects().size(); // ids are 1-based; 0 means none
+-    o.kind = kind;
+-    o.refs = 1;
+-    o.alive = true;
+-    table().push_back(&o);
+-    publish_table();
+-    return &o;
++    ComObj *o;
++    auto *slots = resource_slots(kind);
++    if (slots && !slots->empty()) {
++        o = slots->back();
++        slots->pop_back();
++        const uint32_t next = (o->id & COM_REISSUED) ? o->id + COM_SLOT_MASK + 1u
++                                                       : COM_REISSUED | com_slot(o->id);
++        *o = ComObj{};
++        o->id = next;
++    } else {
++        objects().emplace_back();
++        o = &objects().back();
++        o->id = (uint32_t)objects().size();
++        table().push_back(o);
++        publish_table();
++    }
++    o->kind = kind;
++    o->refs = 1;
++    o->alive = true;
++    return o;
+ }
+
+ std::deque<ComObj> &com_objects() {
+@@ -384,6 +415,12 @@
+         }
+     }
+     o->alive = false;
++    // Retire a slot instead of wrapping its generation. Objects outside
++    // the reusable slot range retain their original monotonic IDs.
++    if (com_slot(o->id) <= COM_SLOT_MASK && o->id < 0x7fff0000u) {
++        if (auto *slots = resource_slots(o->kind))
++            slots->push_back(o);
++    }
+ }
+
+ // ---------------------------------------------------------------------------
+--- a/dx/tests/d3d9_guest_tests.cpp
++++ b/dx/tests/d3d9_guest_tests.cpp
+@@ -415,6 +415,59 @@
+     }
+ }
+
++static void test_resource_slots(uint32_t dev) {
++    // The guest requests and drops temporary render-target surfaces each frame.
++    // Reaching the final generation must not allow stale handles to alias.
++    const uint32_t start = g_com_count;
++    uint32_t first = 0, second = 0, last = 0;
++    for (unsigned i = 0; i < 17000; ++i) {
++        auto *o = com_new(K_D3D9SURFACE);
++        if (!o || !o->id || o->identity || o->refs != 1 || o->internal_refs ||
++            o->d3d9_parent || o->d3d9_level || o->d3d9_resource || com_get(o->id) != o ||
++            com_get(first) || com_get(second) || com_get(last)) {
++            check(false, "fresh COM identity after reuse");
++            return;
++        }
++        last = o->id;
++        if (!i) first = last;
++        if (i == 1) second = last;
++        o->d3d9_level = 42;
++        com_release(o);
++    }
++    check(!com_get(last) && !com_get(first) && !com_get(second) && !com_get(0) &&
++          !com_get(0xffffffffu) && g_com_count <= start + 2, "bounded slots through generation retirement");
++
++    const uint32_t out = sc(0x600);
++    check(call_method(dev, 23, {8, 8, 2, 0, 21, 1, out, 0}) == 0, "texture for transient level views");
++    const uint32_t tex = rd32(out);
++    if (!tex) return;
++    uint32_t old = 0;
++    const uint32_t count = g_com_count;
++    for (unsigned i = 0; i < 512; ++i) {
++        const uint32_t level = i % 2;
++        if (call_method(tex, 18, {level, out}) || !rd32(out)) {
++            check(false, "repeated GetSurfaceLevel");
++            break;
++        }
++        const uint32_t guest = rd32(out);
++        ComObj *view = com_this(guest);
++        if (!view || com_get(old) || view->d3d9_level != level || view->d3d9_parent != com_this(tex)->id ||
++            call_method(tex, 18, {level, out}) || rd32(out) != guest) {
++            check(false, "no stale level aliases and same live identity");
++            break;
++        }
++        old = view->id;
++        call_method(guest, 2);
++        if (com_get(old) != view) {
++            check(false, "second reference keeps level alive");
++            break;
++        }
++        call_method(guest, 2);
++    }
++    check(!com_get(old) && g_com_count <= count + 2, "transient views use bounded storage");
++    call_method(tex, 2);
++}
++
+ int main() {
+     mem_init();
+     imports_init();
+@@ -430,6 +483,7 @@
+     uint32_t device = device_fixture(factory);
+     if (!device)
+         return 1;
++    test_resource_slots(device);
+     {
+         const uint32_t src = sc(0x901), dst = sc(0x941);
+         for (unsigned i = 0; i < 8; ++i)

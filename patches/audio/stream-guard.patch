@@ -1,0 +1,123 @@
+--- a/host/audio/mixer.cpp
++++ b/host/audio/mixer.cpp
+@@ -105,6 +105,49 @@
+     std::vector<float> l, r;
+     uint32_t rate = 22050;
+     bool loop = false;
++    // The Fable mixer writes 35 consecutive 128-frame stereo blocks per
++    // lap. Track the first unwritten source frame, in the player's clock.
++    uint32_t fable_next = 0, fable_writes = 0;
++    double fable_end = -1, fable_resume = 0;
++    float fable_gain = 1;
++    uint64_t fable_wait = 0;
++
++    void forget_ring() {
++        fable_writes = 0;
++        fable_end = -1;
++        fable_resume = 0;
++        fable_gain = 1;
++        fable_wait = 0;
++    }
++
++    void note_ring_write(uint32_t at, uint32_t count, double pos, double played) {
++        if (!loop || rate != 44100 || frames() != 4480 || count != 128 || at % 128 != 0 ||
++            (fable_writes && at != fable_next)) {
++            forget_ring();
++            return;
++        }
++        fable_next = (at + count) % frames();
++        // Wait for a complete continuous lap. A partially populated or
++        // randomly updated looping sample keeps normal DirectSound rules.
++        if (fable_writes < 35) {
++            if (++fable_writes < 35)
++                return;
++            double lead = double(fable_next) - pos;
++            if (lead <= 0)
++                lead += frames();
++            if (lead < 0.5)
++                lead += frames();
++            fable_end = round(played + lead);
++        } else {
++            // Count writes on the absolute sample clock. Recomputing a
++            // modular distance can mistake a full lap for an empty one
++            // when resampling puts the head a fraction below an integer.
++            fable_end += count;
++        }
++        if (fable_end - played > frames() + 1)
++            forget_ring();
++    }
++
+     int completion = 0; // 0 none, 1 a generation, 2 queued bytes
+     uint64_t generation = 0;
+     uint32_t bytes = 0;
+@@ -216,6 +259,11 @@
+ std::map<uint32_t, Reverb> g_reverbs;
+
+ std::mutex g_render_mutex;
++// Guarded by g_render_mutex. Report after shutdown, never from the audio thread.
++struct RingGaps {
++    uint64_t count = 0, frames = 0, maximum = 0;
++};
++RingGaps g_ring_gaps;
+ std::map<int32_t, Player> g_players; // render mutex
+ double g_render_rate = 48000.0;      // render mutex, and read by the clock
+ std::unique_ptr<AudioSink> g_sink;
+@@ -270,8 +318,33 @@
+             p.segments.pop_front();
+             continue;
+         }
++        // An abnormally late guest refill would otherwise replay the old
++        // lap. Keep the final filter taps inside fresh data and leave the
++        // cursor just short of wrapping so the guest can see space to fill.
++        // Return only from this voice, never block the device or other audio.
++        const double left_in_ring = s.fable_end - p.played;
++        if (s.fable_end >= 0 && left_in_ring <= 4) {
++            s.fable_gain = 0;
++            s.fable_resume = s.fable_end;
++            if (!s.fable_wait)
++                ++g_ring_gaps.count;
++            s.fable_wait += frames - i;
++            g_ring_gaps.frames += frames - i;
++            g_ring_gaps.maximum = std::max(g_ring_gaps.maximum, s.fable_wait);
++            return;
++        }
+         float l, r;
+         sample_at(s, p.pos, &l, &r);
++        if (s.fable_end >= 0 && (left_in_ring < 92 || s.fable_gain < 1)) {
++            constexpr float ramp = 88.0f; // 2 ms at 44.1 kHz
++            // The four reserved filter taps belong to the previous run.
++            s.fable_wait = 0;
++            if (p.played >= s.fable_resume)
++                s.fable_gain = std::min({1.0f, s.fable_gain + 1.0f / ramp,
++                                         float(left_in_ring - 4) / ramp});
++            l *= s.fable_gain;
++            r *= s.fable_gain;
++        }
+         if (send)
+             send[i] += (l + r) * 0.5f * p.volume * p.reverb_wet;
+         left[i] += l * p.volume * p.pan_l * p.reverb_dry;
+@@ -1067,6 +1140,8 @@
+                 if (player != g_players.end() && player->second.playing &&
+                     !player->second.segments.empty() && player->second.segments.front() == ring) {
+                     const uint32_t head = uint32_t(player->second.pos);
++                    if (channel->bits == 16 && channel->channels == 2)
++                        ring->note_ring_write(at, written, player->second.pos, player->second.played);
+                     if (head >= at && head < at + written) {
+                         touches_head = true;
+                         from_frame = head - at;
+@@ -1445,5 +1520,15 @@
+     if (g_sink) {
+         g_sink->stop();
+         g_sink.reset();
++        RingGaps gaps;
++        double rate;
++        {
++            std::lock_guard<std::mutex> render(g_render_mutex);
++            gaps = g_ring_gaps;
++            g_ring_gaps = {};
++            rate = g_render_rate;
++        }
++        printf("[host] audio ring: %llu delayed refills, %.3f ms held, max %.3f ms\n",
++               (unsigned long long)gaps.count, gaps.frames * 1000.0 / rate, gaps.maximum * 1000.0 / rate);
+     }
+ }

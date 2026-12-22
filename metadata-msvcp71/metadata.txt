@@ -1,0 +1,10 @@
+format=recomp-code-map-v3
+status=complete
+program=msvcp71.dll
+executable_sha256=df96156f6a548fd6fe5672918de5ae4509d3c810a57bffd2a91de45a3ed5b23b
+language=x86:LE:32:default
+image_base=7c3a0000
+functions=2767
+instructions=64611
+instruction_bytes=180968
+provenance=ghidra-12.1.3

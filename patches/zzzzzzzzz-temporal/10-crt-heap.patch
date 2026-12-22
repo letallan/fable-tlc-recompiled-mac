@@ -1,0 +1,127 @@
+--- a/tools/build.py
++++ b/tools/build.py
+@@ -512,6 +512,8 @@
+     """Hash external Rust inputs and the generation switches that affect output."""
+     translate = cfg["translate"]
+     digest = hashlib.sha256()
++    if key == "msvcr71" and cfg["game"]["id"] == "fable-tlc":
++        digest.update((Path(cfg["dir"]) / "native/crt_hints.py").read_bytes())
+     if key == "main":
+         if cfg["game"]["id"] == "fable-tlc":
+             digest.update((Path(cfg["dir"]) / "native/cache_hints.py").read_bytes())
+@@ -777,6 +779,9 @@
+         if key is not None:
+             command += ["--module", key]
+         subprocess.run(command, cwd=ROOT, check=True)
++        if key == "msvcr71" and cfg["game"]["id"] == "fable-tlc":
++            subprocess.run([sys.executable, Path(cfg["dir"]) / "native/crt_hints.py",
++                            destination], check=True)
+         if key is None and cfg["game"]["id"] == "fable-tlc":
+             subprocess.run([sys.executable, Path(cfg["dir"]) / "native/cache_hints.py",
+                             destination, "--translation", source], check=True)
+--- a/runtime/kernel32.cpp
++++ b/runtime/kernel32.cpp
+@@ -1460,6 +1460,9 @@
+     get_command_line(c);
+ }
+ } // namespace
++bool fable_direct_heap_shim(void (*fn)(X86 *), bool release) {
++    return fn == (release ? k_HeapFree : k_HeapAlloc);
++}
+ void win32_reset_command_line_for_test() {
+     kernel32_wide_reset_command_line();
+     g_cmdline_addr = 0;
+--- a/runtime/imports.cpp
++++ b/runtime/imports.cpp
+@@ -733,6 +733,25 @@
+     if (tracing & kTraceVerbose)
+         recomp_seh_validate_chain_body(c, "import leave", desc);
+     return true;
++}
++
++extern bool fable_direct_heap_shim(void (*fn)(X86 *), bool release);
++extern "C" bool fable_plain_heap_context(X86 *c);
++
++// Test the *current* dispatch record before specializing either CRT path.
++// An import redirect, a mod, a diagnostic or an exceptional return must
++// continue through both translated registration helpers.
++extern "C" int fable_plain_heap_import(X86 *c, uint32_t target, int release) {
++    if (!imports_is_trampoline(target) || g_import_tracing.flags ||
++        g_call_observer || g_return_observer || log_level() >= 2 ||
++        !fable_plain_heap_context(c))
++        return 0;
++    uint32_t idx = (target - TRAMP_BASE) / TRAMP_STRIDE;
++    if (idx >= g_tramp_count)
++        return 0;
++    const auto &d = g_dispatch[idx];
++    return !d.flags && d.argc == 3 && d.pop == 16 &&
++           fable_direct_heap_shim(d.fn, release != 0);
+ }
+
+ bool imports_dispatch(X86 *c, uint32_t target) {
+--- a/runtime/seh.cpp
++++ b/runtime/seh.cpp
+@@ -418,6 +418,23 @@
+         LOGV("SEH leave: no retired frame at ESP=%08x", c->r[R_ESP]);
+ }
+
++// Do not omit a call to the original epilogue if it would also
++// unlink any other host exception frames, or during an active unwind.
++bool fable_plain_heap_context(X86 *c) {
++    auto &state = seh_state();
++    if (state.g_seh_pending_target || state.pending_cpu || state.landing ||
++        !state.dispatches.empty())
++        return false;
++    uint32_t head = chain_head(c);
++    if (head < c->r[R_ESP])
++        return false;
++    for (auto *frame : state.frames) {
++        if (frame->cpu == c && (frame->registration < head || frame->active_landing))
++            return false;
++    }
++    return true;
++}
++
+ uint32_t recomp_seh_pending_target(void) {
+     SehState &state = seh_state();
+     return state.g_seh_pending_target;
+--- a/runtime/tests/runtime_tests.cpp
++++ b/runtime/tests/runtime_tests.cpp
+@@ -1136,7 +1136,37 @@
+     }
+ }
+
++extern "C" int fable_plain_heap_import(X86 *, uint32_t, int);
++static void test_crt_import_guards(X86 *c) {
++    auto before = imports_set_return_observer_get();
++    auto call_before = imports_set_call_observer_get();
++    auto alloc = imports_resolve("KERNEL32.dll", "HeapAlloc");
++    auto release = imports_resolve("KERNEL32.dll", "HeapFree");
++    auto other = imports_resolve("KERNEL32.dll", "HeapSize");
++    const auto head = rd32(c->fs_base);
++    const auto permit = [&] { return fable_plain_heap_import(c, alloc, 0); };
++    if (log_level() < 2 && !before && !call_before) {
++        check(permit() && fable_plain_heap_import(c, release, 1),
++              "two plain CRT shims are available");
++    }
++    check(!fable_plain_heap_import(c, release, 0) && !fable_plain_heap_import(c, alloc, 1) &&
++          !fable_plain_heap_import(c, other, 0) && !fable_plain_heap_import(c, 0, 0) &&
++          !fable_plain_heap_import(c, alloc + 1, 0), "reject redirected or invalid heap imports");
++    imports_set_return_observer([](const char *, uint32_t, uint32_t) {});
++    check(!permit(), "do not bypass an import return observer");
++    imports_set_return_observer(before);
++    imports_set_call_observer([](const char *, const uint32_t *, uint32_t, uint32_t *) {
++        return true;
++    });
++    check(!permit(), "do not bypass an import call observer");
++    imports_set_call_observer(call_before);
++    wr32(c->fs_base, c->r[R_ESP] - 4u);
++    check(!permit(), "defer to the full SEH path for a lower chain head");
++    wr32(c->fs_base, head);
++}
++
+ static void test_heap_shims(X86 *c) {
++    test_crt_import_guards(c);
+     section("HeapAlloc / GlobalAlloc / VirtualAlloc shims");
+     uint32_t h = call_import(c, "KERNEL32.dll", "HeapCreate", {0, 0x1000, 0});
+     check(h != 0, "HeapCreate -> %08x", h);

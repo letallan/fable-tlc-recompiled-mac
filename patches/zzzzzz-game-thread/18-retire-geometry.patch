@@ -1,0 +1,124 @@
+--- a/graphics/d3d8-wgpu/src/d3d9/draw.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw.rs
+@@ -2204,6 +2204,7 @@
+     batch: DrawBatch,
+     index_remap: Vec<u32>,
+     geometry: FastMap<usize, CachedGeometry>,
++    geometry_order: std::collections::VecDeque<usize>,
+     geometry_bytes: u64,
+     geometry_seen: FastMap<usize, (Weak<Vec<u8>>, u64)>,
+     index_bounds: FastMap<usize, CachedIndexBounds>,
+@@ -2278,6 +2279,7 @@
+         self.samplers.clear();
+         self.recorder = Arc::default();
+         self.geometry.clear();
++        self.geometry_order.clear();
+         self.geometry_bytes = 0;
+         self.geometry_seen.clear();
+         self.index_bounds.clear();
+@@ -2293,6 +2295,7 @@
+             self.fable_flush_ns = 0;
+         }
+         self.collect_fable();
++        self.retire_geometry(8);
+         stats::end_frame();
+         self.memo_capture.end_frame(self.frame);
+         if uber::hybrid(gpu) {
+--- a/graphics/d3d8-wgpu/src/d3d9/draw/geometry.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw/geometry.rs
+@@ -784,6 +784,24 @@
+         Ok(GeometryData::Stream(Arc::clone(bytes)))
+     }
+
++    // A village can replace thousands of tiny meshes per minute. A byte
++    // budget alone misses the Metal objects and their driver allocations.
++    // Rotate a bounded number of keys, retaining every live source even if
++    // it has not been drawn lately. The Weak keeps its address unique.
++    pub(super) fn retire_geometry(&mut self, budget: usize) {
++        for _ in 0..budget.min(self.geometry_order.len()) {
++            let key = self.geometry_order.pop_front().unwrap();
++            let entry = self.geometry.get(&key).unwrap();
++            if entry.bytes.strong_count() == 0 {
++                // In-flight batches own independent Arc handles.
++                self.geometry_bytes -= entry.buffer.size();
++                self.geometry.remove(&key);
++            } else {
++                self.geometry_order.push_back(key);
++            }
++        }
++    }
++
+     fn geometry_buffer(
+         &mut self,
+         gpu: &D3d9Gpu,
+@@ -799,16 +817,13 @@
+                 "geometry exceeds the device buffer limit",
+             ));
+         }
++        // Also make progress during a burst of uploads in a single frame.
++        self.retire_geometry(2);
+         if self.geometry_bytes.saturating_add(bytes.len() as u64) > 128 << 20 {
+-            self.geometry
+-                .retain(|_, cached| cached.bytes.strong_count() != 0);
+-            self.geometry_bytes = self
+-                .geometry
+-                .values()
+-                .map(|cached| cached.buffer.size())
+-                .sum();
++            self.retire_geometry(self.geometry_order.len());
+             if self.geometry_bytes.saturating_add(bytes.len() as u64) > 128 << 20 {
+                 self.geometry.clear();
++                self.geometry_order.clear();
+                 self.geometry_bytes = 0;
+             }
+         }
+@@ -831,6 +846,7 @@
+             s.geometry_buffer_creates += 1;
+             s.geometry_buffer_bytes += buffer.size();
+         });
++        self.geometry_order.push_back(key);
+         self.geometry.insert(
+             key,
+             CachedGeometry {
+@@ -841,3 +857,41 @@
+         Ok(buffer)
+     }
+ }
++
++#[cfg(all(test, target_os = "macos"))]
++mod geometry_lifetime_tests {
++    use super::*;
++    use crate::backend::GpuContext;
++
++    #[test]
++    #[ignore = "requires an accessible Apple Metal GPU"]
++    fn expired_meshes_retire_in_slices_without_invalidating_batches() {
++        let ctx = pollster::block_on(GpuContext::new_headless_d3d9()).expect("Metal context");
++        let gpu = D3d9Gpu::from_context(&ctx);
++        let mut draw = D3d9DrawState::default();
++        let live = Arc::new(vec![1u8; 64]);
++        let reused = draw.geometry_buffer(&gpu, &live).unwrap();
++        let inputs: Vec<_> = (0..32).map(|i| Arc::new(vec![i as u8; 128])).collect();
++        let pending: Vec<_> = inputs
++            .iter()
++            .map(|src| draw.geometry_buffer(&gpu, src).unwrap())
++            .collect();
++        assert_eq!(draw.geometry.len(), 33);
++        drop(inputs);
++        draw.retire_geometry(8);
++        assert!(matches!(draw.geometry.len(), 25 | 26));
++        assert_eq!(draw.geometry_order.len(), draw.geometry.len());
++        for _ in 0..5 {
++            draw.retire_geometry(8);
++        }
++        assert_eq!(draw.geometry_order.len(), 1);
++        assert_eq!(draw.geometry.len(), 1);
++        assert_eq!(draw.geometry_bytes, reused.size());
++        assert!(Arc::ptr_eq(&reused, &draw.geometry_buffer(&gpu, &live).unwrap()));
++        assert!(pending.iter().all(|buf| buf.size() == 128 && Arc::strong_count(buf) == 1));
++        draw.clear("geometry lifetime test");
++        assert!(draw.geometry_order.is_empty() && draw.geometry.is_empty());
++        assert_eq!(draw.geometry_bytes, 0);
++        draw.retire_geometry(8);
++    }
++}

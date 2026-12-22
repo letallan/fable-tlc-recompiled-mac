@@ -1,0 +1,415 @@
+--- a/host/gpu/wgpu_surface.mm
++++ b/host/gpu/wgpu_surface.mm
+@@ -9,11 +9,88 @@
+ #include "fable_pacing_layer.h"
+ #endif
+ 
++#if TARGET_OS_OSX
++#import <AppKit/AppKit.h>
++#import <QuartzCore/CADisplayLink.h>
++#include "metal_display_link.h"
++#include <atomic>
++
++static std::atomic<MetalDisplayTick> display_tick{nullptr};
++extern "C" void recomp_set_metal_display_tick(MetalDisplayTick callback) {
++    display_tick.store(callback);
++}
++
++@interface FableDisplayLink : NSObject {
++    std::atomic_bool _supportsGrid;
++    std::atomic_bool _enabled;
++    void *_surface;
++    NSThread *_thread;
++    id _screenObserver;
++}
++- (instancetype)initWithWindow:(NSWindow *)window surface:(void *)surface;
++- (void)stop;
++@end
++
++@implementation FableDisplayLink
++- (instancetype)initWithWindow:(NSWindow *)window surface:(void *)surface {
++    self = [super init];
++    if (!self || !window) return nil;
++    if (@available(macOS 14.0, *)) {
++        CADisplayLink *link = [window displayLinkWithTarget:self selector:@selector(tick:)];
++        if (!link) return nil;
++        _surface = surface;
++        _enabled.store(true);
++        _supportsGrid.store(window.screen.maximumFramesPerSecond == 120);
++        __weak FableDisplayLink *weakSelf = self;
++        _screenObserver = [NSNotificationCenter.defaultCenter
++            addObserverForName:NSWindowDidChangeScreenNotification object:window queue:nil
++            usingBlock:^(NSNotification *event) {
++                FableDisplayLink *clock = weakSelf;
++                if (clock) clock->_supportsGrid.store([(NSWindow *)event.object screen].maximumFramesPerSecond == 120);
++            }];
++        link.preferredFrameRateRange = CAFrameRateRangeMake(60, 120, 120);
++        _thread = [[NSThread alloc] initWithBlock:^{
++            NSRunLoop *loop = NSRunLoop.currentRunLoop;
++            [link addToRunLoop:loop forMode:NSDefaultRunLoopMode];
++            while (!NSThread.currentThread.cancelled) {
++                @autoreleasepool {
++                    [loop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:.05]];
++                }
++            }
++            [link invalidate];
++        }];
++        _thread.name = @"Fable display link";
++        _thread.qualityOfService = NSQualityOfServiceUserInteractive;
++        [_thread start];
++        return self;
++    }
++    return nil;
++}
++- (void)tick:(CADisplayLink *)link API_AVAILABLE(macos(14.0)) {
++    if (!_enabled.load() || !_supportsGrid.load()) return;
++    if (auto callback = display_tick.load()) callback(_surface, link.targetTimestamp);
++}
++- (void)stop {
++    _enabled.store(false);
++    if (_screenObserver) [NSNotificationCenter.defaultCenter removeObserver:_screenObserver];
++    _screenObserver = nil;
++    [_thread cancel];
++    _thread = nil;
++}
++@end
++#endif
++
+ namespace gpu {
+ namespace {
+ std::mutex surface_mutex;
+ std::unordered_set<void *> test_surfaces;
+-std::unordered_map<void *, SDL_MetalView> window_surfaces;
++struct WindowSurface {
++    SDL_MetalView view;
++#if TARGET_OS_OSX
++    FableDisplayLink *clock;
++#endif
++};
++std::unordered_map<void *, WindowSurface> window_surfaces;
+ } // namespace
+ 
+ uint64_t window_surface_flags() {
+@@ -35,7 +112,14 @@
+     surface = (__bridge void *)fable_traced_surface((__bridge CAMetalLayer *)surface);
+ #endif
+     std::lock_guard lock(surface_mutex);
+-    window_surfaces.emplace(surface, view);
++    WindowSurface entry{};
++    entry.view = view;
++#if TARGET_OS_OSX
++    SDL_PropertiesID props = SDL_GetWindowProperties(static_cast<SDL_Window *>(window));
++    NSWindow *native = (__bridge NSWindow *)SDL_GetPointerProperty(props, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
++    entry.clock = [[FableDisplayLink alloc] initWithWindow:native surface:surface];
++#endif
++    window_surfaces.emplace(surface, entry);
+     return surface;
+ }
+ 
+@@ -57,7 +141,10 @@
+         std::lock_guard lock(surface_mutex);
+         owned = test_surfaces.erase(surface) != 0;
+         if (auto found = window_surfaces.find(surface); found != window_surfaces.end()) {
+-            view = found->second;
++            view = found->second.view;
++#if TARGET_OS_OSX
++            [found->second.clock stop];
++#endif
+             window_surfaces.erase(found);
+         }
+     }
+--- a/host/gpu/CMakeLists.txt
++++ b/host/gpu/CMakeLists.txt
+@@ -19,6 +19,9 @@
+   target_sources(gpu_backend PRIVATE wgpu_surface.mm)
+   target_compile_options(gpu_backend PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+   target_link_libraries(gpu_backend PUBLIC "-framework QuartzCore" "-framework Foundation")
++  if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
++    target_link_libraries(gpu_backend PUBLIC "-framework AppKit")
++  endif()
+ else()
+   target_sources(gpu_backend PRIVATE wgpu_surface.cpp)
+ endif()
+--- a/host/present_thread.cpp
++++ b/host/present_thread.cpp
+@@ -1,5 +1,7 @@
+ #include "page_overlay.h"
+ #include "gpu/fable_pacing.h"
++#include "gpu/metal_display_link.h"
++#include "metal_display_clock.h"
+ #include "game_config.h"
+ #include "../runtime/display_seam.h"
+ // Worker-owned swapchain and sealed-frame mailbox, over gpu.h. No window code here.
+@@ -101,7 +103,14 @@
+         return span >= 40;
+     }
+ };
++static thread_local MetalDisplayClock *submitting_display_clock = nullptr;
+ struct Service : std::enable_shared_from_this<Service> {
++    MetalDisplayClock display_clock;
++    int guest_interval = 1;
++    void *clock_surface = nullptr; // protected by mutex
++    bool buffered_display(double ts) const {
++        return !fake && !offscreen && duration_pacing && guest_interval == 1 && display_clock.current(ts);
++    }
+     HostCaptureFactory capture_factory = nullptr;
+     std::mutex mutex;
+     std::condition_variable completed;
+@@ -138,7 +147,8 @@
+                 uint8_t(fake),
+                 uint8_t(duration_pacing),
+                 uint8_t(device && device->minimum_present_duration()),
+-                uint8_t(surface.pending())};
++                uint8_t(surface.pending()),
++                uint8_t(buffered_display(ts))};
+     }
+     bool window_ready() const {
+         return rc_presenter_ready(presenter.value, turn_input(now()));
+@@ -755,6 +765,8 @@
+                 if (auto pending = PresentFrameLease::borrow(opaque))
+                     trace_ack(*pending, "timeout", ts);
+             sweep();
++            if (input.buffered_display && (!mailbox.size() || display_clock.full(now())))
++                return nullptr;
+             const auto selection = rc_presenter_admit(presenter.value, input);
+             f = PresentFrameLease::borrow(selection.frame);
+             for (size_t i = 0; i < 2; ++i) {
+@@ -946,7 +958,9 @@
+             host_stats_note_phase(
+                 HOST_PHASE_COMPOSITE,
+                 std::chrono::duration<double, std::milli>(Clock::now() - turn.started).count());
++            submitting_display_clock = &s.display_clock;
+             s.commit_present(turn.frame, {drawable}, {command});
++            submitting_display_clock = nullptr;
+         };
+         callbacks.complete = [](void *opaque, void *payload, double ts,
+                                 uint8_t automatic) noexcept {
+@@ -1010,7 +1024,7 @@
+                 std::lock_guard lock(s.mutex);
+                 if (s.stop)
+                     return;
+-                if (refresh) {
++                if (refresh && !s.display_clock.current(ts, 0.18)) {
+                     rc_presenter_signal(s.presenter.value, ts, false);
+                 }
+             }
+@@ -1111,6 +1125,24 @@
+ }
+ void host_present_start(void *native_surface, int w, int h) {
+     auto s = begin(false, true, false);
++#if RECOMP_MAC_DISPLAY_LINK
++    static const bool registered = [] {
++        recomp_set_metal_present_duration(+[]() -> double {
++            return submitting_display_clock ? submitting_display_clock->minimum_duration(double(os_monotonic_ns()) * 1e-9) : 0;
++        });
++        recomp_set_metal_display_tick(+[](void *surface, double ts) {
++            auto s = active.load();
++            if (!s) return;
++            std::lock_guard lock(s->mutex);
++            if (s->stop || s->fake || s->offscreen || !s->duration_pacing || s->guest_interval != 1 || s->drawable_w.load() <= 0 || s->drawable_h.load() <= 0 || !surface || s->clock_surface != surface) return;
++            s->display_clock.link.store(ts);
++            rc_presenter_signal(s->presenter.value, ts, true);
++            s->notify_worker();
++        });
++        return true;
++    }();
++    (void)registered;
++#endif
+     // Display acknowledgements can arrive three refreshes after submission.
+     // Match the swapchain's three drawables so that delay does not cap a 120 Hz
+     // producer near 80 FPS. Keep smaller queues available for comparisons.
+@@ -1123,6 +1155,10 @@
+     }
+     s->drawable_w = w;
+     s->drawable_h = h;
++    {
++        std::lock_guard lock(s->mutex);
++        s->clock_surface = native_surface;
++    }
+     s->surface.install(native_surface, w, h);
+     s->surface.apply();
+     fprintf(stderr, "presenter: %dx%d drawable, at most %zu display submissions in flight\n",
+@@ -1172,6 +1208,7 @@
+         // Both sizes change together under the mutex, so game_rect() never
+         // sees (and publishes) a new width with an old height.
+         std::lock_guard lock(s->mutex);
++        s->display_clock.reset();
+         s->drawable_w = w;
+         s->drawable_h = h;
+         s->publish_gate_size(s->game_rect());
+@@ -1187,6 +1224,8 @@
+         // Both sizes change together under the mutex, so game_rect() never
+         // sees (and publishes) a new width with an old height.
+         std::lock_guard lock(s->mutex);
++        s->clock_surface = native_surface;
++        s->display_clock.reset();
+         s->drawable_w = w;
+         s->drawable_h = h;
+         s->publish_gate_size(s->game_rect());
+@@ -1201,6 +1240,8 @@
+     {
+         std::lock_guard lock(s->mutex);
+         s->stop = true;
++        s->clock_surface = nullptr;
++        s->display_clock.reset();
+         if (s->writing)
+             s->writing->pending_native.reset();
+         s->mailbox.each([](const auto &frame) { frame->pending_native.reset(); });
+@@ -1939,9 +1980,14 @@
+ // display to wait for, so a smoke still runs as fast as it can.
+ extern "C" double host_present_refresh_delay(int intervals) {
+     auto s = active.load();
+-    if (!s || s->fake || !s->device || intervals <= 0)
++    if (!s || s->fake || !s->device)
+         return 0.0;
+     std::lock_guard lock(s->mutex);
++    if (s->guest_interval != intervals) {
++        s->guest_interval = intervals;
++        s->display_clock.reset();
++    }
++    if (intervals <= 0) return 0.0;
+     const double period = s->frame_period > 0 ? s->frame_period : 1.0 / 60;
+     const double now = s->device->now_seconds();
+     const double previous = s->queued_flip;
+--- a/dx/d3d9.cpp
++++ b/dx/d3d9.cpp
+@@ -1159,12 +1159,11 @@
+         }
+     }
+     const uint32_t interval = dev->d3d9_device->effective_present().presentation_interval;
+-    if (interval != 0x80000000u) {
+-        const int refreshes = interval >= 8u ? 4 : interval >= 4u ? 3 : interval == 2u ? 2 : 1;
+-        const double delay = host_present_refresh_delay(refreshes);
+-        if (delay > 0)
+-            guest_sleep_ms((uint32_t)(delay * 1000.0));
+-    }
++    const int refreshes = interval == 0x80000000u ? 0 :
++        interval >= 8u ? 4 : interval >= 4u ? 3 : interval == 2u ? 2 : 1;
++    const double delay = host_present_refresh_delay(refreshes);
++    if (delay > 0)
++        guest_sleep_ms((uint32_t)(delay * 1000.0));
+     com_ret(c, D3D_OK9);
+ }
+ 
+--- a/graphics/compositor/include/presenter.h
++++ b/graphics/compositor/include/presenter.h
+@@ -143,7 +143,7 @@
+     double ts, period;
+     size_t flight_limit, capture_backlog;
+     int32_t viewport;
+-    uint8_t offscreen, fake, duration_pacing, minimum_duration, surface_pending;
++    uint8_t offscreen, fake, duration_pacing, minimum_duration, surface_pending, buffered_display;
+ } RcTurnInput;
+ enum RcPresenterFault {
+     RC_FAULT_POOL_STALLED = 1,
+--- a/graphics/compositor/src/presenter/turn.rs
++++ b/graphics/compositor/src/presenter/turn.rs
+@@ -38,6 +38,7 @@
+     pub duration_pacing: u8,
+     pub minimum_duration: u8,
+     pub surface_pending: u8,
++    pub buffered_display: u8,
+ }
+ 
+ #[repr(u32)]
+@@ -146,7 +147,7 @@
+             };
+             frame
+         } else {
+-            let (frame, selection) = self.mailbox.select_owned(input.viewport);
++            let (frame, selection) = self.mailbox.select_owned(input.viewport, input.buffered_display != 0);
+             result.discarded = selection.discarded;
+             result.readiness = selection.readiness;
+             let Some(frame) = frame else {
+--- a/graphics/compositor/src/presenter.rs
++++ b/graphics/compositor/src/presenter.rs
+@@ -100,10 +100,10 @@
+         })
+     }
+ 
+-    fn select_owned(&mut self, viewport: i32) -> (Option<FrameLease>, MailboxSelection) {
++    fn select_owned(&mut self, viewport: i32, buffered_display: bool) -> (Option<FrameLease>, MailboxSelection) {
+         let mut frame = None;
+         let infos = self.infos(true);
+-        let (selected, drops) = select(&infos[..self.frames.len()], viewport);
++        let (selected, drops) = select(&infos[..self.frames.len()], viewport, buffered_display);
+         let mut result = MailboxSelection::default();
+         let mut discarded = 0;
+         for i in (0..self.frames.len()).rev() {
+@@ -145,7 +145,7 @@
+     }
+ }
+ 
+-fn select(frames: &[FrameInfo], viewport: i32) -> (Option<usize>, u64) {
++fn select(frames: &[FrameInfo], viewport: i32, buffered_display: bool) -> (Option<usize>, u64) {
+     let eligible = |f: &FrameInfo| viewport < 0 || (f.viewport != 0) == (viewport != 0);
+     if frames.last().is_some_and(|f| !eligible(f)) {
+         return (None, 0);
+@@ -164,6 +164,10 @@
+             _ => (None, 1 << i),
+         };
+     }
++    // Two physical presentation slots can consume both sealed native frames in order.
++    if buffered_display && frames.first().is_some_and(|f| eligible(f) && f.native != 0 && f.readiness == 1) {
++        return (Some(0), 0);
++    }
+     let mut drops = 0;
+     for i in (0..frames.len()).rev() {
+         let f = &frames[i];
+--- /dev/null
++++ b/host/metal_display_clock.h
+@@ -0,0 +1,41 @@
++#pragma once
++#include <atomic>
++#include <cmath>
++
++// The display-link callback publishes a physical vblank on the Core Animation
++// clock. Only the presentation worker reads or advances the 60 Hz frame grid.
++struct MetalDisplayClock {
++    std::atomic<double> link{0};
++    std::atomic<unsigned> generation{0};
++    unsigned worker_generation = 0;
++    double last_slot = 0;
++    void reset() {
++        link.store(0);
++        ++generation;
++    }
++    bool current(double now, double tolerance = 0.1) const {
++        const double tick = link.load();
++        return tick > 0 && std::abs(tick - now) < tolerance;
++    }
++    bool full(double now) const {
++        return worker_generation == generation.load() && last_slot > now + 0.024;
++    }
++    double minimum_duration(double now) {
++        const double tick = link.load();
++        const unsigned epoch = generation.load();
++        if (worker_generation != epoch || tick <= 0 || std::abs(tick - now) >= 0.1) {
++            worker_generation = epoch;
++            last_slot = 0;
++            if (tick <= 0 || std::abs(tick - now) >= 0.1) return 0;
++        }
++        constexpr double period = 1.0 / 60.0;
++        double next = last_slot + period;
++        if (next < now + 0.002 || next > now + 0.055) {
++            next = tick + period;
++            while (next < now + 0.010) next += period;
++        }
++        last_slot = tick + std::round((next - tick) / (period / 2)) * (period / 2);
++        // At 120 Hz, 15.9 ms holds an image for two refreshes, allowing for timing jitter.
++        return 0.0159;
++    }
++};
+--- /dev/null
++++ b/host/gpu/metal_display_link.h
+@@ -0,0 +1,10 @@
++#pragma once
++#if defined(__APPLE__)
++#include <TargetConditionals.h>
++#if TARGET_OS_OSX
++#define RECOMP_MAC_DISPLAY_LINK 1
++using MetalDisplayTick = void (*)(void *surface, double target_time);
++extern "C" void recomp_set_metal_display_tick(MetalDisplayTick);
++extern "C" void recomp_set_metal_present_duration(double (*)());
++#endif
++#endif

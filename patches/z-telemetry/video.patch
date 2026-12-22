@@ -1,0 +1,118 @@
+--- a/dx/dshow.cpp
++++ b/dx/dshow.cpp
+@@ -38,6 +38,7 @@
+ #include "com.h"
+ #include "dx.h"
+ #include "mf_media.h"
++#include "../platform/os.h"
+ #include "host_api.h"
+ #include "mp3_source.h"
+ #include "../runtime/memory.h"
+@@ -679,6 +680,14 @@
+     std::vector<uint32_t> pins;
+ };
+
++bool trace_movies() {
++    static const bool enabled = [] {
++        const char *v = os_getenv("FABLE_TRACE_MOVIES");
++        return v && !strcmp(v, "1");
++    }();
++    return enabled;
++}
++
+ struct MovieGraph {
+     std::vector<uint32_t> filters;       // our filter ids this graph owns
+     std::vector<uint32_t> guest_filters; // guest IBaseFilter pointers (the renderer)
+@@ -1898,7 +1907,13 @@
+     uint32_t view = com_view(sample, IF_MEDIASAMPLE);
+     if (view) {
+         uint32_t rargs[1] = {view};
++        const uint64_t before = trace_movies() ? os_monotonic_ns() : 0;
+         uint32_t hr = guest_com_method(c, info.renderer_imem, 6, rargs, 1);
++        if (before) {
++            const uint64_t end = os_monotonic_ns();
++            fprintf(stderr, "[movie] sample id=%u time=%.6f pts=%.6f receive_us=%llu hr=%08x\n",
++                    g->id, end * 1e-9, f.pts, (unsigned long long)((end - before) / 1000), hr);
++        }
+         if (hr != S_OK)
+             LOGW("dshow: IMemInputPin::Receive -> %08x", hr);
+     }
+@@ -2983,6 +2998,12 @@
+         return;
+     }
+     graph.automatic_audio = true;
++    if (trace_movies()) {
++        const size_t last = path.find_last_of("/\\");
++        const char *file = path.c_str() + (last == std::string::npos ? 0 : last + 1);
++        fprintf(stderr, "[movie] open id=%u pin=%08x width=%u height=%u file=%s\n",
++                g->id, graph.renderer_pin, graph.video_w, graph.video_h, file);
++    }
+     com_ret(c, S_OK);
+ }
+ void GB_AddSourceFilter(X86 *c) {
+@@ -4261,6 +4282,8 @@
+                 movie_filters_state(c, g, 4); // IBaseFilter::Stop
+             const uint32_t pin = it->second.renderer_pin;
+             const uint32_t hr = guest_com_method(c, pin, 5, nullptr, 0); // IPin::Disconnect
++            if (trace_movies())
++                fprintf(stderr, "[movie] close id=%u pin=%08x disconnect=%08x\n", g->id, pin, hr);
+             if (hr & 0x80000000u)
+                 LOGW("dshow: renderer pin %08x failed Disconnect: %08x", pin, hr);
+             guest_com_method(c, it->second.renderer_imem, 2, nullptr, 0);
+--- a/host/present.cpp
++++ b/host/present.cpp
+@@ -43,6 +43,36 @@
+ uint32_t g_present_count = 0;
+
+ void dump_rgba(const uint8_t *rgba, int w, int h, uint32_t id) {
++    // Bound disk use for extended scripted sessions. Only active with frame dumps.
++    static const uint32_t live = [] {
++        const char *v = os_getenv("FABLE_QA_LIVE");
++        return v ? (uint32_t)strtoul(v, nullptr, 10) : 0u;
++    }();
++    static const bool preview = [] {
++        const char *v = os_getenv("FABLE_QA_PREVIEW");
++        return v && !strcmp(v, "1");
++    }();
++    static uint32_t samples = 0;
++    if (preview && w == 1920 && h == 1080) {
++        // Preserve the same two raw RGB patches sampled in tools/qa_previews.py.
++        std::vector<uint8_t> pixels(90 * 180 * 3);
++        size_t dest = 0;
++        for (int region = 0; region < 2; ++region) {
++            const int x0 = region ? 780 : 894, y0 = region ? 505 : 268;
++            for (int y = y0; y < y0 + 90; ++y) {
++                for (int x = x0; x < x0 + 90; ++x) {
++                    memcpy(&pixels[dest], rgba + (y * w + x) * 4, 3);
++                    dest += 3;
++                }
++            }
++        }
++        char path[1024];
++        snprintf(path, sizeof path, "%s/roi_%08u.ppm", host_dump_dir(), id);
++        if (host_write_ppm(path, pixels.data(), 90, 180))
++            fprintf(stderr, "[movie] roi frame=%u time=%.6f\n", id, os_monotonic_ns() * 1e-9);
++    }
++    if (live && (++samples % live) != 0)
++        return;
+     std::vector<uint8_t> rgb((size_t)w * (size_t)h * 3);
+     for (size_t i = 0, n = (size_t)w * (size_t)h; i < n; ++i) {
+         rgb[i * 3 + 0] = rgba[i * 4 + 0];
+@@ -50,8 +80,15 @@
+         rgb[i * 3 + 2] = rgba[i * 4 + 2];
+     }
+     char path[1024];
+-    snprintf(path, sizeof path, "%s/present_%05u.ppm", host_dump_dir(), id);
+-    host_write_ppm(path, rgb.data(), w, h);
++    if (live) {
++        const uint32_t slot = (samples / live) % 4;
++        snprintf(path, sizeof path, "%s/live_%u.ppm", host_dump_dir(), slot);
++        if (host_write_ppm(path, rgb.data(), w, h))
++            fprintf(stderr, "[qa-frame] id=%u slot=%u time=%.6f\n", id, slot, os_monotonic_ns() * 1e-9);
++    } else {
++        snprintf(path, sizeof path, "%s/present_%05u.ppm", host_dump_dir(), id);
++        host_write_ppm(path, rgb.data(), w, h);
++    }
+ }
+
+ bool capture_frame(uint32_t id) {

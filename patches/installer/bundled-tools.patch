@@ -1,0 +1,39 @@
+--- a/tools/library.py
++++ b/tools/library.py
+@@ -764,7 +764,7 @@
+             known = bool(registry.get("destination"))
+             destination = root if known else Path.home() / ("Applications" if platform.system() == "Darwin" else "Games") / directory.name
+             item.update(game_entry(cfg), id=directory.name, installation=str(destination),
+-                        needsRust=True)
++                        needsRust=not (KIT.parent / "dependencies/manifest.json").is_file())
+             item["state"] = "notInstalled"
+             facts_path = root / ".recomp-toolkit" / "installation.json"
+             facts = {}
+@@ -909,8 +909,8 @@
+ def prerequisites(needs_rust, needs_innoextract=False, needs_unshield=False):
+     checks = []
+     bundled_dependencies = (KIT.parent / "dependencies/manifest.json").is_file()
+-    brew = shutil.which("brew")
+-    if not brew and os.name != "nt":
++    brew = None if bundled_dependencies else shutil.which("brew")
++    if not bundled_dependencies and not brew and os.name != "nt":
+         brew = next((str(path) for path in (Path("/opt/homebrew/bin/brew"), Path("/usr/local/bin/brew"),
+                                            Path("/home/linuxbrew/.linuxbrew/bin/brew")) if path.is_file()), None)
+     if brew:
+--- a/tools/install_jobs.py
++++ b/tools/install_jobs.py
+@@ -871,6 +871,14 @@
+                                       if result.stdout or result.stderr else str(result.returncode)}
+             except (OSError, subprocess.TimeoutExpired):
+                 toolchain[command] = {"path": executable, "version": "unavailable"}
++            # Finder can move or translocate the installer between launches.
++            # Identify the embedded build tools by their contents and location
++            # within the bundle. Keep external toolchain paths significant.
++            embedded = kit.parent / "python" / "bin" / command
++            if command in ("cmake", "ninja") and Path(executable).resolve() == embedded:
++                toolchain[command]["path"] = "bundle:python/bin/" + command
++                with embedded.open("rb") as stream:
++                    toolchain[command]["sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+     options = {key: os.environ.get(key, "") for key in
+                ("CC", "CXX", "CFLAGS", "CXXFLAGS", "LDFLAGS", "SDKROOT",
+                 "MACOSX_DEPLOYMENT_TARGET", "CMAKE_PREFIX_PATH", "RUSTFLAGS", "CMAKE_ARGS", "MAKEFLAGS")}

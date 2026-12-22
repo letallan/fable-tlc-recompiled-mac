@@ -1,0 +1,63 @@
+--- a/host/gpu/fable_spikes.h
++++ b/host/gpu/fable_spikes.h
+@@ -10,7 +10,7 @@
+ namespace fable_spikes {
+ enum Event : uint64_t {
+     Guest = 1, Handoff, Seal, Commit, Draw, Shader, Read, Select, Drawable,
+-    Compose, GPU, Graph, Sleep, Ready, Prepare, ThreadWait, Sample
++    Compose, GPU, Graph, Sleep, Ready, Prepare, ThreadWait, Sample, GuestPhase
+ };
+ struct Record {
+     uint64_t event, thread, frame, start, end, a, b, c;
+--- a/runtime/call_trace.cpp
++++ b/runtime/call_trace.cpp
+@@ -25,6 +25,7 @@
+ #include "call_trace.h"
+ #include "game_config.h"
+ #include "../host/gpu/fable_pacing.h"
++#include "../host/gpu/fable_spikes.h"
+
+ #include "x86.h"
+ #include "guest.h"
+@@ -86,6 +87,7 @@
+ struct TraceState {
+     uint32_t addr;
+     bool simulation;
++    bool guest_phase;
+     bool hero_lookup;
+     bool trace_action;
+     bool measurement_display;
+@@ -416,6 +418,16 @@
+         else recomp_base_ptrs[st->index](c);
+         return;
+     }
++    if (st->guest_phase) {
++        const auto start = fable_spikes::stamp();
++        const auto cpu = fable_spikes::cpu();
++        if (st->next) st->next(c, st->index);
++        else recomp_base_ptrs[st->index](c);
++        const auto elapsed_cpu = fable_spikes::cpu() - cpu;
++        fable_spikes::write(fable_spikes::GuestPhase, st->addr, start,
++                            fable_spikes::stamp(), elapsed_cpu);
++        return;
++    }
+     if (st->simulation) {
+         const uint32_t package = read_stack(c->r[R_ESP], 4);
+         const int32_t tick = package && gm_valid(package, 4) ? int32_t(rd32(package)) : -1;
+@@ -726,6 +738,16 @@
+         arm(nullptr, 0x00416670, "CMainGameComponent::ProcessEventPackage", nullptr, 0);
+         if (g_trace_count) g_traces[0].simulation = true;
+     }
++    if (pace && fable_spikes::trace()) {
++        // Steam 41dc9109... Only outer phases: no per-object instrumentation.
++        // Each record is inclusive of nested calls. Keep the original chain.
++        for (uint32_t addr : {0x00418289u, 0x0041726du, 0x0049dfb0u, 0x004a5a40u,
++                              0x0051fcc0u, 0x00b25950u, 0x00b2ab80u}) {
++            const uint32_t slot = g_trace_count;
++            arm(nullptr, addr, "Fable guest phase", nullptr, 0);
++            if (g_trace_count > slot) g_traces[slot].guest_phase = true;
++        }
++    }
+     if (set_mode) {
+         for (uint32_t addr : {0x009bf7e0u, 0x009bfb30u}) {
+             const uint32_t slot = g_trace_count;

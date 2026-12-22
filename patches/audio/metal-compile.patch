@@ -1,0 +1,268 @@
+--- a/dx/dsound.cpp
++++ b/dx/dsound.cpp
+@@ -18,6 +18,7 @@
+ #include "host_api.h"
+ #include "../runtime/memory.h"
+ #include "../runtime/win32.h"
++#include "game_config.h"
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -1145,6 +1146,10 @@
+ // Commit a sound-buffer write and forward the affected PCM spans to native playback.
+ // Handle circular writes and streaming progress without restarting unchanged audio.
+ void Buffer_Unlock(X86 *c) {
++    // Return from the stream refill at 0x00c57126 in the supported Steam PE.
++    // The setup-time clear uses a different call site on the game thread.
++    if (std::strcmp(RECOMP_GAME_ID, "fable-tlc") == 0 && rd32(c->r[R_ESP]) == 0x00c57129)
++        fable_identify_mixer();
+     ComObj *b = this_buffer(c);
+     if (!b) {
+         com_ret(c, DSERR_INVALIDPARAM);
+--- a/runtime/win32.h
++++ b/runtime/win32.h
+@@ -455,6 +455,11 @@
+ // thread, then take it back. `was_blocked` reports whether this thread was
+ // already parked in a scheduler wait; that state is restored after the dialog.
+ // True means the baton was released and the matching end call is required.
++// During creation of a Metal pipeline, the Fable port can hand the guest
++// scheduler to its identified DirectSound mix thread until the driver returns.
++void fable_identify_mixer();
++bool fable_dedicated_mixer_turn();
++
+ bool sched_host_modal_begin();
+ void sched_host_modal_end(bool began);
+ 
+--- a/runtime/kernel32.cpp
++++ b/runtime/kernel32.cpp
+@@ -2772,6 +2772,23 @@
+ // ---------------------------------------------------------------------------
+ const size_t NO_THREAD = (size_t)-1;
+ 
++// Only the original retail DirectSound mixer thread may be dispatched while
++// the render thread is inside the Metal driver. Both indices are protected by
++// the scheduler lock. Guest execution continues to have exactly one owner.
++size_t fable_mix_thread = NO_THREAD;
++unsigned fable_compile_writes = 0;
++double fable_compile_time = 0.0;
++bool fable_trace_writes() {
++    static const bool enabled = std::getenv("FABLE_TRACE_AUDIO_COMPILE") != nullptr;
++    return enabled;
++}
++size_t fable_compile_caller = NO_THREAD;
++bool fable_permitted(size_t thread) {
++    return fable_compile_caller == NO_THREAD || thread == fable_compile_caller ||
++           thread == fable_mix_thread;
++}
++
++
+ // The last few baton hand-offs, so a scheduler that wedges can say how it got
+ // there instead of hanging silently.  Written under g_sched_m.
+ struct Handoff {
+@@ -2810,7 +2827,7 @@
+ }
+ 
+ bool thread_runnable(const GuestThread *t) {
+-    if (t->finished || t->host_modal)
++    if (t->finished || t->host_modal || !fable_permitted(t->index))
+         return false;
+     if (!t->is_main && !t->spawned)
+         return false;
+@@ -3035,7 +3052,7 @@
+     apply_host_signals_locked();
+     double now = sched_now();
+     for (GuestThread *t : threads()) {
+-        if (!t->blocked)
++        if (!fable_permitted(t->index) || !t->blocked)
+             continue;
+         if (sched_satisfy_locked(t))
+             continue;
+@@ -3063,7 +3080,7 @@
+ size_t sched_wait_driver_locked() {
+     for (size_t i = 0; i < threads().size(); ++i) {
+         const GuestThread *t = threads()[i];
+-        if (!t->finished && !t->host_modal && (t->is_main || t->spawned))
++        if (fable_permitted(i) && !t->finished && !t->host_modal && (t->is_main || t->spawned))
+             return i;
+     }
+     return NO_THREAD;
+@@ -3074,7 +3091,7 @@
+ double sched_earliest_deadline_locked() {
+     double best = 0.0;
+     for (GuestThread *t : threads()) {
+-        if (!t->blocked || !t->has_deadline)
++        if (!fable_permitted(t->index) || !t->blocked || !t->has_deadline)
+             continue;
+         if (best == 0.0 || t->deadline < best)
+             best = t->deadline;
+@@ -3162,7 +3179,8 @@
+         // observe anything this drain does. A process-wide gate would instead
+         // starve input for as long as any worker sat parked inside a hook,
+         // which is a hang rather than a safety property.
+-        if (g_input_pending && g_input_drain && mods_hook_depth() == 0 && g_input_pending()) {
++        if (fable_compile_caller == NO_THREAD && g_input_pending && g_input_drain &&
++            mods_hook_depth() == 0 && g_input_pending()) {
+             g_baton = me;
+             g_sched_m.unlock();
+             g_input_drain();
+@@ -3391,6 +3409,76 @@
+ const uint32_t SCHED_ATOMIC_MAX = 8;
+ __thread uint32_t t_atomic = 0;
+ __thread uint32_t t_atomic_esp[SCHED_ATOMIC_MAX];
++// Entered only while the driver compiles an owned pipeline descriptor.
++// The retail mixing worker performs CPU decode and DirectSound refills. It
++// never uses the D3D device. Other game threads stay parked until the
++// renderer regains the baton. Neither callback reads or writes guest memory.
++bool fable_dedicated_mixer_turn() {
++    // Read only by a guest baton holder. At begin/end the render thread
++    // writes the marker before/after the scheduler transfers that ownership.
++    return t_is_guest && t_self == fable_mix_thread && fable_compile_caller != NO_THREAD;
++}
++static bool fable_compile_begin() {
++    if (!t_is_guest || t_atomic)
++        return false;
++    std::lock_guard<std::mutex> lock(g_sched_m);
++    auto *me = cur_thread();
++    if (g_baton != me->index || !me->is_main || me->host_modal || g_exit_requested ||
++        fable_compile_caller != NO_THREAD || fable_mix_thread >= threads().size())
++        return false;
++    auto *worker = threads()[fable_mix_thread];
++    if (worker == me || worker->finished || worker->host_modal || !worker->spawned)
++        return false;
++    me->host_modal = true;
++    fable_compile_caller = me->index;
++    if (fable_trace_writes()) {
++        fable_compile_writes = 0;
++        fable_compile_time = sched_now();
++    }
++    g_baton = worker->index; // a sleeping mixer drives its own scheduler deadline
++    record_handoff_locked(me->index, g_baton, "Fable Metal compilation");
++    g_sched_cv.notify_all();
++    return true;
++}
++static void fable_compile_end() {
++    // Keep the worker-only restriction until me has regained ownership.
++    sched_host_modal_end(true);
++    std::lock_guard<std::mutex> lock(g_sched_m);
++    if (fable_trace_writes())
++        fprintf(stderr, "[fable-audio] Metal compile start=%.6f elapsed=%.3f mixer-writes=%u\n",
++                fable_compile_time, sched_now() - fable_compile_time, fable_compile_writes);
++    fable_compile_caller = NO_THREAD;
++    g_sched_cv.notify_all();
++}
++
++#if defined(__APPLE__)
++extern "C" void fable_set_pipeline_callbacks(bool (*)(), void (*)()) __attribute__((weak_import));
++#endif
++void fable_identify_mixer() {
++    if (!t_is_guest)
++        return;
++    std::lock_guard<std::mutex> lock(g_sched_m);
++    auto *worker = cur_thread();
++    if (worker->is_main || worker->start != 0x00c35510 || !worker->spawned || g_baton != worker->index)
++        return;
++    if (fable_mix_thread == worker->index) {
++        if (fable_compile_caller != NO_THREAD && fable_trace_writes())
++            ++fable_compile_writes;
++        return;
++    }
++    if (fable_mix_thread < threads().size() && !threads()[fable_mix_thread]->finished)
++        return;
++    fable_mix_thread = worker->index;
++#if defined(__APPLE__)
++    if (fable_set_pipeline_callbacks) {
++        fable_set_pipeline_callbacks(fable_compile_begin, fable_compile_end);
++        if (fable_trace_writes())
++            fprintf(stderr, "[fable-audio] Metal compile worker index=%zu start=0x%08x\n",
++                    worker->index, worker->start);
++    }
++#endif
++}
++
+ void sched_atomic_enter(uint32_t esp) {
+     if (t_atomic < SCHED_ATOMIC_MAX)
+         t_atomic_esp[t_atomic] = esp;
+--- a/host/boot.cpp
++++ b/host/boot.cpp
+@@ -245,6 +245,11 @@
+ }
+ 
+ uint32_t boot_time_source() {
++    // A worker taking its audio-only turn must still observe real game time.
++    // UI, GDI refresh and input callbacks are serviced once the render thread
++    // returns from the Metal compiler. The SDL device keeps its own clock.
++    if (fable_dedicated_mixer_turn())
++        return host_time_source_is_pinned() ? host_pinned_clock_value() : raw_millis();
+     boot_clock_poll();
+     uint32_t t = host_time_source_is_pinned() ? host_pinned_clock_value() : raw_millis();
+     if (!g_in_tick && t != g_last_tick_ms) {
+@@ -278,6 +283,8 @@
+ //
+ // So this services the host once and answers truthfully.
+ bool boot_message_waiter() {
++    if (fable_dedicated_mixer_turn())
++        return host_messages_pending();
+     // The same re-entry guard the time source uses: servicing the host posts
+     // messages, and posting one reads the clock.
+     if (!g_in_tick) {
+@@ -465,7 +472,7 @@
+ // yields keep the stream fed too.
+ bool g_mods_checkpoint = false;
+ void boot_checkpoint() {
+-    if (g_mods_checkpoint)
++    if (g_mods_checkpoint && !fable_dedicated_mixer_turn())
+         mods_registry_pump();
+     dsound_pump();
+ }
+--- a/graphics/d3d8-wgpu/src/d3d9/draw.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw.rs
+@@ -32,6 +32,35 @@
+ use geometry::*;
+ mod trace;
+ pub(crate) mod uber;
++
++type PipelineCallbacks = (extern "C" fn() -> bool, extern "C" fn());
++static PIPELINE_CALLBACKS: std::sync::OnceLock<PipelineCallbacks> = std::sync::OnceLock::new();
++
++#[unsafe(no_mangle)]
++pub extern "C" fn fable_set_pipeline_callbacks(
++    begin: extern "C" fn() -> bool,
++    end: extern "C" fn(),
++) {
++    let _ = PIPELINE_CALLBACKS.set((begin, end));
++}
++
++struct PipelineWait(Option<extern "C" fn()>);
++impl PipelineWait {
++    fn begin() -> Self {
++        Self(
++            PIPELINE_CALLBACKS
++                .get()
++                .and_then(|(begin, end)| begin().then_some(*end)),
++        )
++    }
++}
++impl Drop for PipelineWait {
++    fn drop(&mut self) {
++        if let Some(end) = self.0 {
++            end();
++        }
++    }
++}
+ 
+ fn trace_compilation() -> bool {
+     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+@@ -2332,9 +2361,10 @@
+             );
+         }
+         let started = Instant::now();
+-        let result = gpu.validate("Draw", || {
+-            Ok(self.create_pipeline(gpu, key.clone(), recipe))
+-        });
++        let result = {
++            let _waiting = PipelineWait::begin();
++            gpu.validate("Draw", || Ok(self.create_pipeline(gpu, key.clone(), recipe)))
++        };
+         let ms = started.elapsed().as_secs_f64() * 1000.0;
+         self.pipeline_ms += ms;
+         if trace_compilation() || ms >= 50.0 || result.is_err() {

@@ -1,0 +1,165 @@
+--- a/dx/dshow.cpp
++++ b/dx/dshow.cpp
+@@ -711,6 +711,7 @@
+     bool audio_connected = false, audio_started = false, audio_unavailable = false;
+     std::vector<int16_t> pcm;
+     size_t pcm_pos = 0;
++    double audio_end = 0; // deadline of the last PCM actually handed to the mixer
+     int32_t volume = 0, balance = 0;
+     uint32_t event = 0; // the completion event handle, once asked for
+     std::deque<uint32_t> events;
+@@ -1770,6 +1771,7 @@
+         }
+     }
+     p.audio_started = false;
++    p.audio_end = 0;
+ }
+ 
+ void movie_close_media(MoviePlay &p) {
+@@ -1912,6 +1914,11 @@
+     const uint32_t ahead = (uint32_t)rate * block; // one second
+     while (p.audio_started ? host_audio_queued_bytes(p.channel) < ahead : true) {
+         if (p.pcm_pos == p.pcm.size()) {
++            // ASF can interleave the next audio packet after many compressed
++            // video packets. Queue a second of PCM before the host starts a
++            // voice, preserving those video packets for their own PTS.
++            if (p.media.has_video())
++                p.media.fill_audio(size_t(rate) * channels, true);
+             std::vector<int16_t> more = p.media.take_audio();
+             if (more.empty())
+                 return; // nothing decoded yet; a later tick brings more
+@@ -1940,7 +1947,6 @@
+                 movie_stop_audio(p, true);
+                 return;
+             }
+-            p.pcm_pos += bytes / 2;
+         } else {
+             const uint32_t queued = host_audio_queued_bytes(p.channel);
+             bytes = bytes < ahead - queued ? bytes : ahead - queued;
+@@ -1950,8 +1956,10 @@
+             int32_t taken = host_audio_queue(p.channel, p.pcm.data() + p.pcm_pos, bytes);
+             if (taken <= 0)
+                 return;
+-            p.pcm_pos += (size_t)taken / 2;
++            bytes = (uint32_t)taken;
+         }
++        p.pcm_pos += bytes / 2;
++        p.audio_end = std::max(p.audio_end, now_seconds()) + bytes / (double(rate) * block);
+     }
+ }
+ 
+@@ -1991,7 +1999,11 @@
+     }
+     movie_feed_audio(p);
+     if (p.media_done && !p.ended_posted && !p.have_next) {
+-        const bool draining = p.audio_started && host_audio_queued_bytes(p.channel) > 0;
++        // The host queue counts appended buffers, excluding the initial
++        // host_audio_play buffer. Its cursor can report empty while the
++        // final samples are still audible.
++        const bool draining = p.audio_started &&
++                              (now_seconds() < p.audio_end || host_audio_queued_bytes(p.channel));
+         if (!draining) {
+             p.ended_posted = true;
+             LOGV("dshow: movie %08x completed after %llu frames", g->id,
+--- a/dx/mf_media.h
++++ b/dx/mf_media.h
+@@ -43,6 +43,9 @@
+     // the file ends. Audio-only files need this; with video, next_video feeds
+     // the same queue.
+     void fill_audio(size_t samples);
++    // Retain compressed video packets for the next next_video() call while
++    // preloading a movie's audio. The lookahead queue is bounded.
++    void fill_audio(size_t samples, bool preserve_video);
+     // Hands over everything decoded so far, leaving the queue empty.
+     std::vector<int16_t> take_audio();
+     bool finished() const;
+--- a/dx/mf_media.cpp
++++ b/dx/mf_media.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <deque>
+ 
+ #ifdef RECOMP_HAVE_FFMPEG
+ extern "C" {
+@@ -27,9 +28,13 @@
+     AVPacket *packet = nullptr;
+     int video_index = -1, audio_index = -1;
+     std::vector<int16_t> pcm;
+-    bool eof = false, drained_audio = false;
++    bool eof = false, drained_audio = false, drained_video = false;
++    std::deque<AVPacket> pending_video;
++    size_t pending_video_bytes = 0;
+ 
+     ~State() {
++        for (auto &queued : pending_video)
++            av_packet_unref(&queued);
+         av_packet_free(&packet);
+         av_frame_free(&frame);
+         av_frame_free(&audio_frame);
+@@ -245,11 +250,23 @@
+             av_frame_unref(s_->frame);
+             return true;
+         }
+-        if (s_->eof)
+-            return false;
++        if (!s_->pending_video.empty()) {
++            AVPacket &queued = s_->pending_video.front();
++            avcodec_send_packet(s_->video, &queued);
++            s_->pending_video_bytes -= size_t(queued.size);
++            av_packet_unref(&queued);
++            s_->pending_video.pop_front();
++            continue;
++        }
++        if (s_->eof) {
++            if (s_->drained_video)
++                return false;
++            s_->drained_video = true;
++            avcodec_send_packet(s_->video, nullptr);
++            continue;
++        }
+         if (av_read_frame(s_->input, s_->packet) < 0) {
+             s_->eof = true;
+-            avcodec_send_packet(s_->video, nullptr);
+             if (s_->audio && !s_->drained_audio) {
+                 s_->drained_audio = true;
+                 avcodec_send_packet(s_->audio, nullptr);
+@@ -267,9 +284,16 @@
+ }
+ 
+ void Media::fill_audio(size_t samples) {
++    fill_audio(samples, false);
++}
++
++void Media::fill_audio(size_t samples, bool preserve_video) {
+     if (!s_ || s_->audio_index < 0)
+         return;
+     while (s_->pcm.size() < samples && !s_->eof) {
++        if (preserve_video &&
++            (s_->pending_video.size() >= 512 || s_->pending_video_bytes >= 8 * 1024 * 1024))
++            break;
+         if (av_read_frame(s_->input, s_->packet) < 0) {
+             s_->eof = true;
+             if (!s_->drained_audio) {
+@@ -279,7 +303,11 @@
+             }
+             break;
+         }
+-        if (s_->packet->stream_index == s_->audio_index &&
++        if (preserve_video && s_->packet->stream_index == s_->video_index) {
++            s_->pending_video_bytes += size_t(s_->packet->size);
++            s_->pending_video.emplace_back();
++            av_packet_move_ref(&s_->pending_video.back(), s_->packet);
++        } else if (s_->packet->stream_index == s_->audio_index &&
+             avcodec_send_packet(s_->audio, s_->packet) >= 0)
+             drain_audio(*s_);
+         av_packet_unref(s_->packet);
+@@ -324,6 +352,7 @@
+     return false;
+ }
+ void Media::fill_audio(size_t) {}
++void Media::fill_audio(size_t, bool) {}
+ std::vector<int16_t> Media::take_audio() {
+     return {};
+ }

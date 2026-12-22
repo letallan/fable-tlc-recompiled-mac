@@ -1,0 +1,381 @@
+--- a/runtime/kernel32.cpp
++++ b/runtime/kernel32.cpp
+@@ -930,6 +930,41 @@
+     set_eax(c, 1);
+ }
+
++void k_GetFileSizeEx(X86 *c) {
++    HObj *file = handle_get(arg(c, 0), H_FILE);
++    uint32_t dst = arg(c, 1);
++    OsStat st{};
++    if (!file || !dst || !gm_valid(dst, 8)) {
++        set_last_error(file ? 87 : ERROR_INVALID_HANDLE_);
++        set_eax(c, 0);
++        return;
++    }
++    if (os_fd_stat(file->fd, &st) != 0) {
++        set_last_error(31); // ERROR_GEN_FAILURE
++        set_eax(c, 0);
++        return;
++    }
++    const uint64_t size = uint64_t(st.size);
++    wr32(dst, uint32_t(size));
++    wr32(dst + 4, uint32_t(size >> 32));
++    set_eax(c, 1);
++}
++
++// The virtual filesystem exposes regular files, never a raw device.
++void k_DeviceIoControl(X86 *c) {
++    uint32_t returned = arg(c, 6);
++    if (!handle_get(arg(c, 0), H_FILE)) {
++        set_last_error(ERROR_INVALID_HANDLE_);
++    } else if (!arg(c, 7) && (!returned || !gm_valid(returned, 4))) {
++        set_last_error(87); // ERROR_INVALID_PARAMETER
++    } else {
++        if (returned && gm_valid(returned, 4))
++            wr32(returned, 0);
++        set_last_error(1); // ERROR_INVALID_FUNCTION
++    }
++    set_eax(c, 0);
++}
++
+ void k_GetFileSize(X86 *c) {
+     HObj *o = handle_get(arg(c, 0), H_FILE);
+     uint32_t phigh = arg(c, 1);
+@@ -6106,6 +6141,8 @@
+     {"KERNEL32.dll", "SetFilePointer", 4, k_SetFilePointer},
+     {"KERNEL32.dll", "GetFileInformationByHandle", 2, k_GetFileInformationByHandle},
+     {"KERNEL32.dll", "GetFileSize", 2, k_GetFileSize},
++    {"KERNEL32.dll", "GetFileSizeEx", 2, k_GetFileSizeEx},
++    {"KERNEL32.dll", "DeviceIoControl", 8, k_DeviceIoControl},
+     {"KERNEL32.dll", "CloseHandle", 1, k_CloseHandle},
+     {"KERNEL32.dll", "FlushFileBuffers", 1, k_FlushFileBuffers},
+     {"KERNEL32.dll", "SetEndOfFile", 1, k_SetEndOfFile},
+--- a/runtime/kernel32_wide.cpp
++++ b/runtime/kernel32_wide.cpp
+@@ -1,5 +1,6 @@
+ // UTF-16 kernel32 entry points and shared profile APIs.
+ #include "kernel32_internal.h"
++#include "case16.h"
+ #include "game_config.h"
+ #include "windows_version.h"
+ #include "loader.h"
+@@ -580,6 +581,54 @@
+ void k_lstrlenW(X86 *c) {
+     set_eax(c, wstrlen(arg(c, 0)));
+ }
++// lstrcpynW counts UTF-16 code units, including space for the terminator.
++// A bounded copy must stop reading at the limit even if the source is longer.
++void copy_units(X86 *c, bool bounded) {
++    const uint32_t dst = arg(c, 0), src = arg(c, 1);
++    const int32_t size = bounded ? int32_t(arg(c, 2)) : int32_t(GUEST_SIZE / 2);
++    if (!dst || !src || !gm_valid(dst, 2) || !gm_valid(src, 2) || size <= 0) {
++        set_eax(c, 0);
++        return;
++    }
++    const uint32_t limit = uint32_t(size) - 1;
++    uint32_t count = 0;
++    while (count < limit) {
++        if (!gm_valid(src + 2 * count, 2) || !gm_valid(dst + 2 * count, 2)) {
++            set_eax(c, 0);
++            return;
++        }
++        if (!rd16(src + 2 * count))
++            break;
++        ++count;
++    }
++    if (!gm_valid(dst, (count + 1) * 2)) {
++        set_eax(c, 0);
++        return;
++    }
++    memmove(g_mem + dst, g_mem + src, count * 2);
++    wr16(dst + count * 2, 0);
++    set_eax(c, dst);
++}
++void k_lstrcpynW(X86 *c) {
++    copy_units(c, true);
++}
++void k_lstrcpyW(X86 *c) {
++    copy_units(c, false);
++}
++void k_lstrcmpiW(X86 *c) {
++    uint32_t a = arg(c, 0), b = arg(c, 1);
++    while (a && b && gm_valid(a, 2) && gm_valid(b, 2)) {
++        const uint16_t x = guest_text::case_unit(rd16(a), true);
++        const uint16_t y = guest_text::case_unit(rd16(b), true);
++        if (x != y || !x) {
++            set_eax(c, (x > y) - (x < y));
++            return;
++        }
++        a += 2;
++        b += 2;
++    }
++    set_eax(c, 0);
++}
+ void k_lstrcatW(X86 *c) {
+     uint32_t dest = arg(c, 0), src = arg(c, 1), n = wstrlen(dest), extra = wstrlen(src);
+     if (dest && gm_valid(dest, n * 2) && extra < (GUEST_SIZE - dest) / 2 - n) {
+@@ -1251,6 +1300,7 @@
+     {"KERNEL32.dll", "GetCPInfoExW", 3, k_GetCPInfoExW},
+     {"KERNEL32.dll", "GetUserDefaultUILanguage", 0, k_GetUserDefaultUILanguage},
+     {"KERNEL32.dll", "GetSystemDefaultUILanguage", 0, k_GetSystemDefaultUILanguage},
++    {"KERNEL32.dll", "GetSystemDefaultLangID", 0, k_GetSystemDefaultUILanguage},
+     {"KERNEL32.dll", "GetThreadUILanguage", 0, k_GetThreadUILanguage},
+     {"KERNEL32.dll", "GetThreadPreferredUILanguages", 4, k_GetPreferredUILanguages},
+     {"KERNEL32.dll", "GetUserPreferredUILanguages", 4, k_GetPreferredUILanguages},
+@@ -1261,6 +1311,9 @@
+     {"KERNEL32.dll", "GetConsoleOutputCP", 0, k_GetConsoleOutputCP},
+
+     {"KERNEL32.dll", "lstrlenW", 1, k_lstrlenW},
++    {"KERNEL32.dll", "lstrcpyW", 2, k_lstrcpyW},
++    {"KERNEL32.dll", "lstrcpynW", 3, k_lstrcpynW},
++    {"KERNEL32.dll", "lstrcmpiW", 2, k_lstrcmpiW},
+     {"KERNEL32.dll", "lstrcatW", 2, k_lstrcatW},
+     {"KERNEL32.dll", "FormatMessageW", 7, k_FormatMessageW},
+     {"KERNEL32.dll", "OutputDebugStringW", 1, k_OutputDebugStringW},
+--- a/runtime/user32.cpp
++++ b/runtime/user32.cpp
+@@ -1602,6 +1602,30 @@
+     int32_t def[4] = {0, 0, w ? w->w : 640, w ? w->h : 480};
+     for (int i = 0; i < 4; ++i)
+         wr32(r + 4 * (uint32_t)i, (uint32_t)(g_clipped ? g_clip[i] : def[i]));
++    set_eax(c, 1);
++}
++
++void u_GetCaretBlinkTime(X86 *c) {
++    set_eax(c, 500); // Guest caret blink interval in milliseconds.
++}
++void u_PtInRect(X86 *c) {
++    const uint32_t rect = arg(c, 0);
++    const int32_t x = int32_t(arg(c, 1)), y = int32_t(arg(c, 2)); // POINT by value.
++    set_eax(c, rect && gm_valid(rect, 16) &&
++                   x >= int32_t(rd32(rect)) && y >= int32_t(rd32(rect + 4)) &&
++                   x < int32_t(rd32(rect + 8)) && y < int32_t(rd32(rect + 12)));
++}
++void u_OffsetRect(X86 *c) {
++    const uint32_t rect = arg(c, 0);
++    if (!rect || !gm_valid(rect, 16)) {
++        set_eax(c, 0);
++        return;
++    }
++    const uint32_t dx = arg(c, 1), dy = arg(c, 2);
++    for (uint32_t corner : {rect, rect + 8}) {
++        wr32(corner, rd32(corner) + dx);
++        wr32(corner + 4, rd32(corner + 4) + dy);
++    }
+     set_eax(c, 1);
+ }
+
+@@ -1757,6 +1781,10 @@
+     set_eax(c, len);
+ }
+
++void u_wvsprintfW(X86 *c) {
++    format_into(c, arg(c, 0), gm_wstr(arg(c, 1), 4096), arg(c, 2), true);
++}
++
+ void u_wvsprintfA(X86 *c) {
+     format_into(c, arg(c, 0), gm_str(arg(c, 1), 4096), arg(c, 2), false);
+ }
+@@ -2231,11 +2259,15 @@
+     {"USER32.dll", "SetCursor", 1, u_SetCursor},
+     {"USER32.dll", "SetCursorPos", 2, u_SetCursorPos},
+     {"USER32.dll", "GetDoubleClickTime", 0, u_GetDoubleClickTime},
++    {"USER32.dll", "GetCaretBlinkTime", 0, u_GetCaretBlinkTime},
++    {"USER32.dll", "PtInRect", 3, u_PtInRect},
++    {"USER32.dll", "OffsetRect", 3, u_OffsetRect},
+     {"USER32.dll", "GetKeyboardType", 1, u_GetKeyboardType},
+     {"USER32.dll", "GetKeyboardLayout", 1, u_GetKeyboardLayout},
+     {"USER32.dll", "MessageBoxA", 4, u_MessageBoxA},
+     {"USER32.dll", "MessageBoxW", 4, u_MessageBoxW},
+     {"USER32.dll", "wvsprintfA", 3, u_wvsprintfA},
++    {"USER32.dll", "wvsprintfW", 3, u_wvsprintfW},
+     // Variadic and therefore cdecl: the caller cleans the stack.
+     {"USER32.dll", "wsprintfA", ARGC_CDECL, u_wsprintfA},
+     {"USER32.dll", "wsprintfW", ARGC_CDECL, u_wsprintfW},
+@@ -2262,6 +2294,7 @@
+     {"USER32.dll", "ToUnicode", 6, u_ToUnicode},
+     {"USER32.dll", "SendInput", 3, u_SendInput},
+     {"USER32.dll", "PostThreadMessageA", 4, u_PostThreadMessageA},
++    {"USER32.dll", "PostThreadMessageW", 4, u_PostThreadMessageA},
+     {"USER32.dll", "GetQueueStatus", 1, u_GetQueueStatus},
+     {"USER32.dll", "GetForegroundWindow", 0, u_GetForegroundWindow},
+     {"USER32.dll", "WaitMessage", 0, u_WaitMessage},
+--- a/runtime/user32_vcl.cpp
++++ b/runtime/user32_vcl.cpp
+@@ -321,23 +321,28 @@
+ void kill_timer(X86 *c) {
+     set_eax(c, timers.erase({arg(c, 0), arg(c, 1)}) != 0);
+ }
+-std::string prop_key(uint32_t p) {
+-    return p < 0x10000 ? "#atom" + std::to_string(p) : gm_wstr(p);
+-}
++std::string prop_key(uint32_t p, bool wide) {
++    if (p < 0x10000)
++        return "#atom" + std::to_string(p);
++    return wide ? gm_wstr(p) : gm_str(p);
++}
++template <bool Wide>
+ void get_prop(X86 *c) {
+     Window *w = find_window(arg(c, 0));
+-    auto key = prop_key(arg(c, 1));
++    auto key = prop_key(arg(c, 1), Wide);
+     set_eax(c, w && w->props.count(key) ? w->props[key] : 0);
+ }
++template <bool Wide>
+ void set_prop(X86 *c) {
+     Window *w = find_window(arg(c, 0));
+     if (w)
+-        w->props[prop_key(arg(c, 1))] = arg(c, 2);
++        w->props[prop_key(arg(c, 1), Wide)] = arg(c, 2);
+     set_eax(c, w != nullptr);
+ }
++template <bool Wide>
+ void remove_prop(X86 *c) {
+     Window *w = find_window(arg(c, 0));
+-    auto key = prop_key(arg(c, 1));
++    auto key = prop_key(arg(c, 1), Wide);
+     uint32_t old = w && w->props.count(key) ? w->props[key] : 0;
+     if (w)
+         w->props.erase(key);
+@@ -1601,9 +1606,12 @@
+ #define U(name, n, fn) {"USER32.dll", name, n, fn}
+     U("SetTimer", 4, set_timer),
+     U("KillTimer", 2, kill_timer),
+-    U("GetPropW", 2, get_prop),
+-    U("SetPropW", 3, set_prop),
+-    U("RemovePropW", 2, remove_prop),
++    U("GetPropW", 2, get_prop<true>),
++    U("GetPropA", 2, get_prop<false>),
++    U("SetPropW", 3, set_prop<true>),
++    U("SetPropA", 3, set_prop<false>),
++    U("RemovePropW", 2, remove_prop<true>),
++    U("RemovePropA", 2, remove_prop<false>),
+     U("SetParent", 2, set_parent),
+     U("GetParent", 1, get_parent),
+     U("GetAncestor", 2, get_ancestor),
+--- a/runtime/user32_wide.cpp
++++ b/runtime/user32_wide.cpp
+@@ -1,6 +1,7 @@
+ // UTF-16 window entry points share the ANSI window and message model. Temporary
+ // conversion buffers live in the guest arena and are freed after synchronous callbacks.
+ #include "user32_internal.h"
++#include "case16.h"
+ #include "resources.h"
+ #include "memory.h"
+ #include "gdi_image.h"
+@@ -434,18 +435,7 @@
+              utf16_units(gm_wstr(arg(c, 1), arg(c, 2) == 0xffffffffu ? 0x8000 : arg(c, 2))));
+     draw_text(c);
+ }
+-uint16_t case_unit(uint16_t ch, bool upper) {
+-    if (upper) {
+-        if ((ch >= 'a' && ch <= 'z') || (ch >= 0xe0 && ch <= 0xfe && ch != 0xf7) ||
+-            (ch >= 0x3b1 && ch <= 0x3cb && ch != 0x3c2) || (ch >= 0x430 && ch <= 0x44f))
+-            return ch - 32;
+-        if (ch == 0x3c2)
+-            return 0x3a3;
+-    } else if ((ch >= 'A' && ch <= 'Z') || (ch >= 0xc0 && ch <= 0xde && ch != 0xd7) ||
+-               (ch >= 0x391 && ch <= 0x3ab && ch != 0x3a2) || (ch >= 0x410 && ch <= 0x42f))
+-        return ch + 32;
+-    return ch;
+-}
++using guest_text::case_unit;
+ void char_case(X86 *c, bool upper, bool buffer) {
+     uint32_t p = arg(c, 0);
+     if (!buffer && p < 0x10000) {
+@@ -685,6 +675,7 @@
+     W("DefFrameProcW", 5, def_frame),
+     W("DefMDIChildProcW", 4, def_w),
+     W("CallWindowProcW", 5, call_proc),
++    W("CallWindowProcA", 5, call_proc),
+     W("PeekMessageW", 5, peek_message),
+     W("DispatchMessageW", 1, dispatch_message),
+     W("SendMessageW", 4, send_w),
+--- a/runtime/misc.cpp
++++ b/runtime/misc.cpp
+@@ -1235,6 +1235,11 @@
+ void o_CoInitialize(X86 *c) {
+     set_eax(c, 0);
+ } // S_OK
++void o_CoFreeUnusedLibraries(X86 *c) {
++    // All supported COM classes are linked into the host. There is no
++    // dynamic in-process server to unload or apartment state to release.
++    set_eax(c, 0);
++}
+ void o_CoUninitialize(X86 *c) {
+     set_eax(c, 0);
+ }
+@@ -1402,6 +1407,16 @@
+         guest_call(c, imports_resolve("USER32.dll", "SendMessageA"), args, 4);
+     }
+     set_eax(c, ime ? 1 : 0);
++}
++// The guest keyboard has no IME window, candidate list or conversion mode.
++void i_no_ime(X86 *c) {
++    set_eax(c, 0);
++}
++void i_ImmGetVirtualKey(X86 *c) {
++    set_eax(c, 0xe5); // VK_PROCESSKEY, no untranslated IME key pending.
++}
++void i_ImmGetCompositionStringW(X86 *c) {
++    set_eax(c, 0xffffffffu); // IMM_ERROR_NODATA
+ }
+ void i_ImmGetContext(X86 *c) {
+     set_eax(c, 0);
+@@ -3137,11 +3152,22 @@
+     {"ole32.dll", "IsEqualGUID", 2, o_IsEqualGUID},
+     {"ole32.dll", "CoFileTimeToDosDateTime", 3, o_CoFileTimeToDosDateTime},
+     {"ole32.dll", "CoUninitialize", 0, o_CoUninitialize},
++    {"ole32.dll", "CoFreeUnusedLibraries", 0, o_CoFreeUnusedLibraries},
+     {"ole32.dll", "PropVariantClear", 1, o_PropVariantClear},
+     {"ole32.dll", "PropVariantCopy", 2, o_PropVariantCopy},
+     // IMM32
+     {"IMM32.dll", "ImmIsUIMessageA", 4, i_ImmIsUIMessageA},
+     {"IMM32.dll", "ImmGetContext", 1, i_ImmGetContext},
++    {"IMM32.dll", "ImmGetIMEFileNameA", 3, i_no_ime},
++    {"IMM32.dll", "ImmGetVirtualKey", 1, i_ImmGetVirtualKey},
++    {"IMM32.dll", "ImmNotifyIME", 4, i_no_ime},
++    {"IMM32.dll", "ImmGetDefaultIMEWnd", 1, i_no_ime},
++    {"IMM32.dll", "ImmGetConversionStatus", 3, i_no_ime},
++    {"IMM32.dll", "ImmIsIME", 1, i_no_ime},
++    {"IMM32.dll", "ImmSetConversionStatus", 3, i_no_ime},
++    {"IMM32.dll", "ImmGetCandidateListW", 4, i_ImmGetCandidateListA},
++    {"IMM32.dll", "ImmGetCompositionStringW", 4, i_ImmGetCompositionStringW},
++    {"IMM32.dll", "ImmSimulateHotKey", 2, i_no_ime},
+     {"IMM32.dll", "ImmReleaseContext", 2, i_ImmReleaseContext},
+     {"IMM32.dll", "ImmGetOpenStatus", 1, i_ImmGetOpenStatus},
+     {"IMM32.dll", "ImmSetOpenStatus", 2, i_ImmSetOpenStatus},
+@@ -3281,6 +3307,7 @@
+     {"WINMM.dll", "waveOutGetDevCapsA", 3, m_waveBadDevice},
+     {"WINMM.dll", "waveOutOpen", 6, m_waveBadDevice},
+     {"WINMM.dll", "waveOutClose", 1, m_waveInvalidHandle},
++    {"WINMM.dll", "waveOutMessage", 4, m_waveInvalidHandle},
+     {"WINMM.dll", "waveOutPrepareHeader", 3, m_waveInvalidHandle},
+     {"WINMM.dll", "waveOutUnprepareHeader", 3, m_waveInvalidHandle},
+     {"WINMM.dll", "waveOutWrite", 3, m_waveInvalidHandle},
+--- /dev/null
++++ b/runtime/case16.h
+@@ -0,0 +1,22 @@
++#pragma once
++#include <cstdint>
++
++namespace guest_text {
++// Simple case pairs used by the guest. Full locale collation is outside this table.
++inline uint16_t case_unit(uint16_t ch, bool upper) {
++    if (upper && ch >= 0x450 && ch <= 0x45f)
++        return ch - 80;
++    if (!upper && ch >= 0x400 && ch <= 0x40f)
++        return ch + 80;
++    if (upper) {
++        if ((ch >= 'a' && ch <= 'z') || (ch >= 0xe0 && ch <= 0xfe && ch != 0xf7) ||
++            (ch >= 0x3b1 && ch <= 0x3cb && ch != 0x3c2) || (ch >= 0x430 && ch <= 0x44f))
++            return ch - 32;
++        if (ch == 0x3c2)
++            return 0x3a3;
++    } else if ((ch >= 'A' && ch <= 'Z') || (ch >= 0xc0 && ch <= 0xde && ch != 0xd7) ||
++               (ch >= 0x391 && ch <= 0x3ab && ch != 0x3a2) || (ch >= 0x410 && ch <= 0x42f))
++        return ch + 32;
++    return ch;
++}
++} // namespace guest_text

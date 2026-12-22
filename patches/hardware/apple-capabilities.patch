@@ -1,0 +1,168 @@
+--- a/platform/CMakeLists.txt
++++ b/platform/CMakeLists.txt
+@@ -23,7 +23,10 @@
+   target_link_libraries(recomp_platform PUBLIC "-framework CoreFoundation")
+ endif()
+ if(APPLE AND NOT IOS)
+-  target_link_libraries(recomp_platform PUBLIC "-framework CoreServices")
++  target_sources(recomp_platform PRIVATE apple_hardware.mm)
++  target_compile_options(recomp_platform PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
++  target_link_libraries(recomp_platform PUBLIC "-framework CoreServices" "-framework IOKit"
++                                               "-framework Foundation" "-framework Metal")
+ endif()
+ target_compile_options(recomp_platform PRIVATE ${RECOMP_WARN_STRICT})
+ recomp_optimize(recomp_platform 2)
+--- /dev/null
++++ b/platform/apple_hardware.h
+@@ -0,0 +1,10 @@
++#pragma once
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++#if TARGET_OS_OSX
++#include <cstdint>
++// Return zero when the host does not expose a usable measurement.
++uint64_t apple_nominal_cpu_hz();
++uint64_t apple_gpu_working_set_bytes();
++#endif
++#endif
+--- /dev/null
++++ b/platform/apple_hardware.mm
+@@ -0,0 +1,58 @@
++#include "apple_hardware.h"
++
++#import <Foundation/Foundation.h>
++#import <IOKit/IOKitLib.h>
++#import <Metal/Metal.h>
++#include <sys/sysctl.h>
++#include <algorithm>
++#include <cstring>
++
++uint64_t apple_nominal_cpu_hz() {
++    static const uint64_t frequency = []() -> uint64_t {
++        uint64_t hz = 0;
++        size_t size = sizeof hz;
++        if (sysctlbyname("hw.cpufrequency_max", &hz, &size, nullptr, 0) == 0 && hz >= 100000000)
++            return hz;
++#if defined(__arm64__)
++        // The performance/super cluster's DVFS table contains little-endian pairs
++        // of frequency and voltage. Apple Silicon through M3 uses Hz, M4+ uses kHz.
++        // This is the nominal maximum used to scale the virtual x86 TSC.
++        io_service_t pmgr = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceNameMatching("pmgr"));
++        if (!pmgr)
++            return 0;
++        CFTypeRef value = IORegistryEntryCreateCFProperty(pmgr, CFSTR("voltage-states5-sram"),
++                                                          kCFAllocatorDefault, 0);
++        IOObjectRelease(pmgr);
++        if (!value)
++            return 0;
++        if (CFGetTypeID(value) == CFDataGetTypeID()) {
++            auto data = static_cast<CFDataRef>(value);
++            const auto length = CFDataGetLength(data);
++            if (length % 8 == 0 && length <= 8192) {
++                for (CFIndex offset = 0; offset < length; offset += 8) {
++                    uint32_t raw;
++                    std::memcpy(&raw, CFDataGetBytePtr(data) + offset, sizeof raw);
++                    uint64_t rate = CFSwapInt32LittleToHost(raw);
++                    if (rate >= 100000 && rate <= 10000000)
++                        rate *= 1000;
++                    if (rate >= 100000000 && rate <= 10000000000ull)
++                        hz = std::max(hz, rate);
++                }
++            }
++        }
++        CFRelease(value);
++#endif
++        return hz;
++    }();
++    return frequency;
++}
++
++uint64_t apple_gpu_working_set_bytes() {
++    static const uint64_t budget = []() -> uint64_t {
++        @autoreleasepool {
++            id<MTLDevice> device = MTLCreateSystemDefaultDevice();
++            return device ? device.recommendedMaxWorkingSetSize : 0;
++        }
++    }();
++    return budget;
++}
+--- a/runtime/cpu.cpp
++++ b/runtime/cpu.cpp
+@@ -15,6 +15,8 @@
+ #include "reloc.h"
+ #include "linear_trace.h"
+ #include "../platform/os.h"
++#include "../platform/apple_hardware.h"
++#include <atomic>
+ 
+ #include <setjmp.h>
+ #include <stdio.h>
+@@ -559,11 +561,19 @@
+ // A monotonically increasing cycle counter derived from the millisecond clock,
+ // so repeated runs see the same ordering.
+ void recomp_rdtsc(X86 *c) {
+-    static uint64_t tsc = 0;
+-    uint64_t from_ms = (uint64_t)host_millis() * 1000000ull;
+-    if (from_ms > tsc)
+-        tsc = from_ms;
+-    tsc += 1000;
++    static const uint64_t cycles_per_ms = []() -> uint64_t {
++#if defined(__APPLE__) && TARGET_OS_OSX
++        if (uint64_t hz = apple_nominal_cpu_hz())
++            return hz / 1000;
++#endif
++        return 1000000; // the original virtual 1 GHz counter
++    }();
++    static std::atomic<uint64_t> last{0};
++    uint64_t sample = uint64_t(host_millis()) * cycles_per_ms;
++    uint64_t previous = last.load(std::memory_order_relaxed), tsc;
++    do {
++        tsc = sample > previous ? sample : previous + 1;
++    } while (!last.compare_exchange_weak(previous, tsc, std::memory_order_relaxed));
+     c->r[R_EAX] = (uint32_t)tsc;
+     c->r[R_EDX] = (uint32_t)(tsc >> 32);
+ }
+--- a/dx/ddraw.cpp
++++ b/dx/ddraw.cpp
+@@ -21,6 +21,7 @@
+ #include "host_api.h"
+ #include "ddraw.h"
+ #include "../runtime/memory.h"
++#include "../platform/apple_hardware.h"
+ #include "../runtime/imports.h"
+ #include "../runtime/win32.h"
+ 
+@@ -348,6 +349,13 @@
+         unsigned long mb = strtoul(s, nullptr, 0);
+         return mb ? (uint32_t)mb * 1024u * 1024u : 0u;
+     }
++#if defined(__APPLE__) && TARGET_OS_OSX
++    if (uint64_t working_set = apple_gpu_working_set_bytes()) {
++        // DirectDraw surfaces also consume the guest's 32-bit backing heap.
++        const uint64_t addressable = uint64_t(GUEST_HEAP_END) - GUEST_HEAP_BASE;
++        return static_cast<uint32_t>(std::min(working_set, addressable));
++    }
++#endif
+     return 32u * 1024u * 1024u;
+ }
+ 
+@@ -4995,10 +5003,15 @@
+         gm_zero(addr + 4, size - 4);
+         wr32(addr + DDCAPS_OFF_dwCaps, DDCAPS_BLT | DDCAPS_BLTCOLORFILL | DDCAPS_BLTSTRETCH |
+                                            DDCAPS_COLORKEY | DDCAPS_PALETTE | DDCAPS_3D);
+-        if (size > DDCAPS_OFF_dwVidMemTotal + 4) {
+-            wr32(addr + DDCAPS_OFF_dwVidMemTotal, 32u * 1024 * 1024);
+-            wr32(addr + DDCAPS_OFF_dwVidMemFree, 24u * 1024 * 1024);
+-        }
++        auto *device = this_ddraw(c);
++        uint32_t capacity = ddraw_vram_capacity(device);
++        if (!capacity)
++            capacity = 32u * 1024 * 1024;
++        const uint64_t used = device ? device->vram_used : 0;
++        if (size >= DDCAPS_OFF_dwVidMemTotal + 4)
++            wr32(addr + DDCAPS_OFF_dwVidMemTotal, capacity);
++        if (size >= DDCAPS_OFF_dwVidMemFree + 4)
++            wr32(addr + DDCAPS_OFF_dwVidMemFree, used >= capacity ? 0u : capacity - uint32_t(used));
+     }
+     com_ret(c, DD_OK);
+ }

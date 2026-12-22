@@ -1,0 +1,43 @@
+.DS_Store
+/Fable The Lost Chapters/
+/build/
+/dist/
+/local-checkpoints/
+/.cache/
+__pycache__/
+*.pyc
+.env
+.env.*
+._*
+__MACOSX/
+*.dSYM/
+*.ipa
+*.app/
+*.log
+*.ppm
+*.pcm
+*.p12
+*.pfx
+*.mobileprovision
+*.keychain-db
+*.zip
+*.dmg
+*.exe
+*.dll
+*.big
+*.wad
+*.wmv
+*.ogg
+*.lut
+*.sav
+*.hs
+*.qs
+*.cp
+*.o
+*.a
+*.dylib
+/Game Data/
+/Language Packs/
+/Saves/
+/.recomp-toolkit/
+/.venv/

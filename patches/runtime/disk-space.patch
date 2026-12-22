@@ -1,0 +1,71 @@
+--- a/runtime/kernel32.cpp
++++ b/runtime/kernel32.cpp
+@@ -20,6 +20,7 @@
+ #include "loader.h"
+ 
+ #include <errno.h>
++#include <filesystem>
+ #include "../platform/os.h"
+ 
+ #include <setjmp.h>
+@@ -1957,19 +1958,40 @@
+     }
+     set_eax(c, gm_put_str(buf, path.c_str(), len));
+ }
+-// The same virtual volume GetDiskFreeSpaceA describes: 4 GiB free of 8 GiB.
++void disk_free_space_ex(X86 *c, const std::string &name) {
++    namespace fs = std::filesystem;
++    const auto path = win32_host_path(name);
++    std::error_code ec;
++    if (path.empty() || !fs::is_directory(path, ec)) {
++        set_last_error(ec == std::errc::permission_denied ? ERROR_ACCESS_DENIED_ : ERROR_PATH_NOT_FOUND_);
++        set_eax(c, 0);
++        return;
++    }
++    const auto space = fs::space(path, ec);
++    if (ec) {
++        set_last_error(ERROR_ACCESS_DENIED_);
++        set_eax(c, 0);
++        return;
++    }
++    const uint64_t sizes[] = {space.available, space.capacity, space.free};
++    for (unsigned i = 0; i < 3; ++i) {
++        const uint32_t dst = arg(c, i + 1);
++        if (dst && !gm_valid(dst, 8)) {
++            set_last_error(87); // ERROR_INVALID_PARAMETER
++            set_eax(c, 0);
++            return;
++        }
++    }
++    for (unsigned i = 0; i < 3; ++i)
++        if (const auto dst = arg(c, i + 1))
++            wr64(dst, sizes[i]);
++    set_eax(c, 1);
++}
+ void k_GetDiskFreeSpaceExA(X86 *c) {
+-    log_once("GetDiskFreeSpaceExA", "GetDiskFreeSpaceExA: reporting a fixed virtual volume");
+-    const uint64_t free_bytes = 8ull * 512 * 0x00100000, total = 8ull * 512 * 0x00200000;
+-    const uint64_t values[] = {free_bytes, total, free_bytes};
+-    for (int i = 0; i < 3; ++i) {
+-        uint32_t p = arg(c, 1 + i);
+-        if (p && gm_valid(p, 8)) {
+-            wr32(p, (uint32_t)values[i]);
+-            wr32(p + 4, (uint32_t)(values[i] >> 32));
+-        }
+-    }
+-    set_eax(c, 1);
++    disk_free_space_ex(c, arg(c, 0) ? gm_str(arg(c, 0)) : ".");
++}
++void k_GetDiskFreeSpaceExW(X86 *c) {
++    disk_free_space_ex(c, arg(c, 0) ? gm_wstr(arg(c, 0)) : ".");
+ }
+ void k_HeapValidate(X86 *c) {
+     log_once("HeapValidate", "HeapValidate: checks block ownership only, not heap integrity");
+@@ -5986,6 +6008,7 @@
+     {"KERNEL32.dll", "GetDateFormatA", 6, k_GetDateFormatA},
+     {"KERNEL32.dll", "GetTimeFormatA", 6, k_GetTimeFormatA},
+     {"KERNEL32.dll", "GetDiskFreeSpaceExA", 4, k_GetDiskFreeSpaceExA},
++    {"KERNEL32.dll", "GetDiskFreeSpaceExW", 4, k_GetDiskFreeSpaceExW},
+     {"KERNEL32.dll", "GetLongPathNameA", 3, k_GetLongPathNameA},
+     {"KERNEL32.dll", "GetOverlappedResult", 4, imports_unsupported},
+     {"KERNEL32.dll", "HeapValidate", 3, k_HeapValidate},

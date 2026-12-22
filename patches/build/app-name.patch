@@ -1,0 +1,11 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -98,7 +98,7 @@
+   message(FATAL_ERROR "tools/gen_game_config.py failed for ${RECOMP_GAME_DIR}")
+ endif()
+ include(${CMAKE_BINARY_DIR}/generated/game_config.cmake)
+-if(NOT RECOMP_APP_NAME MATCHES "^[A-Za-z0-9_-]+$")
++if(NOT RECOMP_APP_NAME MATCHES "^[A-Za-z0-9_-]+( [A-Za-z0-9_-]+)*$")
+   message(FATAL_ERROR "Invalid app_name in ${RECOMP_GAME_DIR}/game.toml: ${RECOMP_APP_NAME}")
+ endif()
+ include_directories(${CMAKE_BINARY_DIR}/generated)

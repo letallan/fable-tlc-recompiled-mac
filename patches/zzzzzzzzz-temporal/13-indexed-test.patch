@@ -1,0 +1,170 @@
+--- a/dx/tests/guest_abi.h
++++ b/dx/tests/guest_abi.h
+@@ -79,7 +79,8 @@
+ // A COM method: `this` is the first argument and the slot comes from the
+ // object's own vtable, so this exercises the real guest indirection.
+ static uint32_t call_method(uint32_t iface_ptr, uint32_t slot,
+-                            std::initializer_list<uint32_t> rest = {}) {
++                            std::initializer_list<uint32_t> rest = {},
++                            uint32_t return_pc = 0x00401000u) {
+     uint32_t vtbl = rd32(iface_ptr + COM_OFF_vtbl);
+     uint32_t target = rd32(vtbl + slot * 4);
+     std::vector<uint32_t> a;
+@@ -92,8 +93,7 @@
+         wr32(esp, a[i]);
+     }
+     esp -= 4;
+-    const uint32_t RET = 0x00401000u;
+-    wr32(esp, RET);
++    wr32(esp, return_pc);
+     g_cpu.r[R_ESP] = esp;
+     uint32_t before = esp;
+     g_cpu.checkpoint_countdown = 0;
+--- a/dx/tests/d3d9_guest_tests.cpp
++++ b/dx/tests/d3d9_guest_tests.cpp
+@@ -280,6 +280,133 @@
+     render(0,255,0);
+ }
+
++// Compare the COM path with a known discard site over several complete packet
++// rotations. Each draw uses a different scissor and solid pixel constant. A
++// stale snapshot, reordering or omitted fence changes at least one pixel.
++static void test_staged_draws(uint32_t dev) {
++    constexpr uint32_t discard = 0x00b9e718, immediate = 0x00401000;
++    const auto out = sc(0x600), code = sc(0x700), lock = sc(0x900);
++    const uint32_t vs[] = {0xfffe0101, 31,0x80000000,0x900f0000,
++                           1,0xc00f0000,0x90e40000,0xffff};
++    const uint32_t ps[] = {0xffff0101, 1,0x800f0000,0xa0e40000,0xffff};
++    const uint32_t decl[] = {0,3, 255,17};
++    auto bind = [&](uint32_t slot, const auto& input) {
++        memcpy(gm_ptr(code),input,sizeof(input));
++        if (call_method(dev,slot,{code,out})) return false;
++        const uint32_t obj = rd32(out);
++        if (!obj) return false;
++        bool ok = call_method(dev,slot+1,{obj}) == 0;
++        call_method(obj,2);
++        return ok;
++    };
++    if (!bind(86,decl) || !bind(91,vs) || !bind(106,ps)) {
++        check(false, "create programmable test state");
++        return;
++    }
++    const float vertices[] = {-1,-1,0.5f,1, -1,1,0.5f,1, 1,1,0.5f,1, 1,-1,0.5f,1};
++    const uint16_t indices[] = {0,1,2,0,2,3};
++    auto buffer = [&](uint32_t slot, uint32_t format, const auto& input) {
++        if (call_method(dev,slot,{uint32_t(sizeof(input)),0,format,2,out,0})) return 0u;
++        uint32_t obj = rd32(out);
++        if (!obj || call_method(obj,11,{0,0,lock,0})) return 0u;
++        memcpy(gm_ptr(rd32(lock)),input,sizeof(input));
++        return call_method(obj,12) ? 0u : obj;
++    };
++    const auto vb = buffer(26,0,vertices), ib = buffer(27,101,indices);
++    if (!vb || !ib || call_method(dev,100,{0,vb,0,16}) || call_method(dev,104,{ib})) {
++        check(false, "create and bind indexed test buffers");
++        return;
++    }
++    check(!call_method(dev,57,{22,1}) && !call_method(dev,57,{7,0}), "disable culling and depth");
++    const uint32_t vtex[] = {0xfffe0101, 31,0x80000000,0x900f0000, 1,0xc00f0000,0x90e40000,
++                             1,0xe00f0000,0x90e40000,0xffff};
++    const uint32_t ptex[] = {0xffff0101, 66,0xb00f0000, 5,0x800f0000,0xb0e40000,0xa0e40000,0xffff};
++    uint32_t surfaces[2] = {};
++    for (unsigned i = 0; i < 2; ++i) {
++        check(!call_method(dev,23,{1,1,1,0,21,1,out,0}), "create packet texture");
++        surfaces[i] = rd32(out);
++        if (!surfaces[i] || call_method(surfaces[i],19,{0,lock,0,0})) {
++            check(false, "lock packet texture");
++            return;
++        }
++        wr32(rd32(lock+4), i ? 0xffffffffu : 0xffff00ffu);
++        check(!call_method(surfaces[i],20,{0}), "upload packet texture");
++    }
++    check(!call_method(dev,118,{9,out}), "create packet visibility query");
++    const auto query = rd32(out);
++    if (!query) return;
++    // On Metal an occlusion segment reports visible / invisible. The host
++    // estimates coverage using the viewport. Compare against identical
++    // non-queued submissions instead of assuming exact pixel counts.
++    uint32_t reference = 0;
++    for (unsigned pass = 0; pass < 6; ++pass) {
++        const bool measure = pass == 0 || pass == 3;
++        if (pass == 5) check(bind(91,vtex) && bind(106,ptex), "bind packet texture shaders");
++        check(!call_method(dev,57,{174,0}) && !call_method(dev,43,{0,0,1,0xff000000,0x3f800000,0}),
++              "clear indexed test image");
++        check(!call_method(dev,41) && !call_method(dev,57,{174,1}), "begin scissored test");
++        for (unsigned i = 0; i < 256; ++i) {
++            unsigned x = i % 16, y = i / 16;
++            uint32_t rect[] = {x,y,x+1,y+1};
++            const float color[] = {float(x & 1),float(pass == 5 || (y & 1)),1.0f,1.0f};
++            if (pass == 5 && !x) check(!call_method(dev,65,{0,surfaces[y&1]}), "switch packet texture");
++            if (measure && i == 64) check(!call_method(query,6,{2}), "begin packet query");
++            if (measure && i == 128) check(!call_method(query,6,{1}), "end packet query");
++            memcpy(gm_ptr(code),rect,sizeof(rect));
++            memcpy(gm_ptr(lock),color,sizeof(color));
++            uint32_t pc = pass == 0 || (pass == 2 && i % 27 == 0) ? immediate : discard;
++            if (pass == 4) {
++                // Check the 1/2/3-pop thunks with a known parent and with
++                // an unrecognized one. The COM shim consumes 32 stack bytes.
++                constexpr uint32_t sites[] = {0x00a0abd5,0x00a0ac8f,0x00a0ad2d,0x00a0ad78};
++                constexpr uint32_t parents[] = {0x00be79a8,0x00b6e576,0x00b659a5,0x00bf55f4};
++                constexpr uint32_t extra[] = {12,4,12,8};
++                const unsigned k = (i / 2) % 4;
++                pc = sites[k];
++                g_cpu.r[R_ESP] -= 16;
++                memset(gm_ptr(g_cpu.r[R_ESP]),0,16);
++                wr32(g_cpu.r[R_ESP]+extra[k], (i & 1) ? immediate : parents[k]);
++            }
++            check(!call_method(dev,75,{code}) && !call_method(dev,109,{0,lock,1}) &&
++                  !call_method(dev,82,{4,0,0,4,0,2},pc), "one indexed pixel");
++            if (pass == 4) g_cpu.r[R_ESP] += 16;
++        }
++        check(call_method(dev,82,{4,0,0xffffffff,4,0,2},discard) == 0x8876086c,
++              "indexed hint overflow is rejected before scheduling");
++        check(!call_method(dev,42), "end indexed test scene");
++        auto& host = *com_this(dev,IF_D3DDEVICE9)->d3d9_device;
++        if (pass == 4)
++            check(host.present_hidden({},{}).code == recomp::d3d::StatusCode::Ok,
++                  "hidden window accepts a valid present");
++        auto image = pass == 4 ? host.present_readback() : host.present({},{});
++        if (measure) {
++            uint32_t pending = 1;
++            for (unsigned n = 0; n < 128 && pending == 1; ++n)
++                pending = call_method(query,7,{out,4,1});
++            if (pass == 0) reference = rd32(out);
++            check(!pending && reference && rd32(out) == reference,
++                  "query visibility matches immediate submission");
++        }
++        bool correct = image.bytes.size() >= 16*16*4;
++        for (unsigned i = 0; correct && i < 256; ++i) {
++            correct = image.bytes[4*i] == (i & 1 ? 255 : 0) &&
++                      image.bytes[4*i+1] == (i & 16 ? 255 : 0) &&
++                      image.bytes[4*i+2] == 255;
++            if (!correct)
++                fprintf(stderr,"Pass %u at %u: got %u,%u,%u\n",pass,i,image.bytes[4*i],
++                        image.bytes[4*i+1],image.bytes[4*i+2]);
++        }
++        check(correct, "all 256 pixels match their individual constants");
++    }
++    call_method(query,2);
++    call_method(dev,65,{0,0});
++    for (const auto texture : surfaces) call_method(texture,2);
++    call_method(dev,100,{0,0,0,0});
++    call_method(dev,104,{0});
++    call_method(vb,2);
++    call_method(ib,2);
++}
++
+ static void test_point_sprites(uint32_t dev) {
+     const uint32_t out = sc(0x600), code = sc(0x700), vertices = sc(0x900);
+     const uint32_t vs[] = {
+@@ -501,6 +628,11 @@
+         wr32(src, 1); wr32(src + 4, 0);
+         check(!call_method(device, 113, {14, src, 2}) && !call_method(device, 114, {14, dst, 2}) &&
+               rd32(dst) == 1 && rd32(dst+4) == 0, "boolean constants at the last two registers");
++    }
++    if (getenv("FABLE_TEST_STAGED")) {
++        test_staged_draws(device);
++        printf("D3D9 indexed state: %d checks, %d failures\n", g_checks, g_failures);
++        return g_failures != 0;
+     }
+     if (getenv("FABLE_TEST_SHORT2")) {
+         test_signed_short2(device);

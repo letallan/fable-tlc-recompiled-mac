@@ -1,0 +1,45 @@
+--- a/dx/d3d_bridge_helpers.h
++++ b/dx/d3d_bridge_helpers.h
+@@ -495,6 +495,9 @@
+     rust::Box<recomp::d3d::D3d9Resource> value;
+     std::map<uint64_t, D3d9Staging> staging;
+     std::optional<rust::Box<recomp::d3d::GuestBuffer>> guest_buffer;
++    // Number of successful nested Lock calls awaiting a successful Unlock.
++    // Errors conservatively keep synchronization enabled.
++    uint64_t guest_locks = 0;
+     std::optional<rust::Box<recomp::d3d::GuestTexture>> guest_texture;
+
+     D3d9HostResource() : value(recomp::d3d::new_d3d9_resource()) {}
+--- a/dx/d3d9.cpp
++++ b/dx/d3d9.cpp
+@@ -294,10 +294,13 @@
+ static bool d3d9_sync_locked_buffers(X86 *c, ComObj *dev) {
+     auto callbacks = guest_memory_callbacks();
+     for (size_t slot = 16; slot <= 32; ++slot) {
+-        ComObj *o = com_get(dev->d3d9_device->live_bindings[slot]);
++        const auto id = dev->d3d9_device->live_bindings[slot];
++        if (!id) continue;
++        ComObj *o = com_get(id);
+         if (!o || !o->d3d9_resource || !o->d3d9_resource->guest_buffer)
+             continue;
+         auto &resource = *o->d3d9_resource;
++        if (!resource.guest_locks) continue;
+         auto status = recomp::d3d::guest_buffer_sync(**resource.guest_buffer, *resource.value,
+                                                      reinterpret_cast<uintptr_t>(&callbacks));
+         if (status.code != recomp::d3d::StatusCode::Ok) {
+@@ -5782,6 +5785,7 @@
+     auto status = recomp::d3d::guest_buffer_lock(
+         **resource.guest_buffer, d3d9_buffer_budget(), *resource.value,
+         reinterpret_cast<uintptr_t>(&callbacks), arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4));
++    if (status.code == recomp::d3d::StatusCode::Ok) ++resource.guest_locks;
+     com_ret(c, bridge_result(c, status));
+ }
+
+@@ -5797,5 +5801,7 @@
+     auto status =
+         recomp::d3d::guest_buffer_unlock(**resource.guest_buffer, d3d9_buffer_budget(),
+                                          *resource.value, reinterpret_cast<uintptr_t>(&callbacks));
++    if (status.code == recomp::d3d::StatusCode::Ok && resource.guest_locks)
++        --resource.guest_locks;
+     com_ret(c, bridge_result(c, status));
+ }

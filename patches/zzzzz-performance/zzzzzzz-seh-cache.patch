@@ -1,0 +1,56 @@
+--- a/runtime/seh.cpp
++++ b/runtime/seh.cpp
+@@ -65,7 +65,26 @@
+         char phase[32] = {}, detail[512] = {};
+     };
+     std::map<X86 *, Diagnostic> diagnostics;
++    // Only normal unlink returns a frame here. Landing pads and orphaned
++    // records keep their original, stable addresses until they are retired.
++    SehFrame *spare[8]{};
++    size_t spare_count = 0;
++    SehFrame *acquire() {
++        if (!spare_count)
++            return new SehFrame{};
++        SehFrame *f = spare[--spare_count];
++        *f = SehFrame{};
++        return f;
++    }
++    void recycle(SehFrame *f) {
++        if (spare_count == sizeof(spare) / sizeof(*spare))
++            delete f;
++        else
++            spare[spare_count++] = f;
++    }
+     ~SehState() {
++        while (spare_count)
++            delete spare[--spare_count];
+         for (SehFrame *f : frames)
+             delete f;
+         for (SehDispatch *d : dispatches)
+@@ -319,7 +338,7 @@
+     recomp_seh_validate_chain(c, "enter", "");
+     uint32_t reg = chain_head(c);
+     validate_registration(c, reg, 0);
+-    SehFrame *f = new SehFrame{};
++    SehFrame *f = state.acquire();
+     f->cpu = c;
+     // Some helpers fill caller-reserved words above their own saved registers.
+     // The published chain head identifies the record, independently of ESP.
+@@ -342,6 +361,8 @@
+
+ void recomp_seh_frame_orphan(X86 *c, uint64_t mark) {
+     SehState &state = seh_state();
++    if (state.frames.empty() || state.frames.back()->generation <= mark)
++        return;
+     for (SehFrame *f : state.frames)
+         if (f->cpu == c && f->generation > mark && !f->retired &&
+             f->callback_depth == recomp_callback_depth() && f->registration >= c->r[R_ESP]) {
+@@ -388,7 +409,7 @@
+                 f->retired = true; // intercept still needs this stable environment
+             else {
+                 state.frames.erase(state.frames.begin() + i);
+-                delete f;
++                state.recycle(f);
+             }
+             removed = true;
+         }

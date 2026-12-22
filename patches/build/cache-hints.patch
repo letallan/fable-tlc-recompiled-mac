@@ -1,0 +1,23 @@
+--- a/tools/build.py
++++ b/tools/build.py
+@@ -513,6 +513,10 @@
+     translate = cfg["translate"]
+     digest = hashlib.sha256()
+     if key == "main":
++        if cfg["game"]["id"] == "fable-tlc":
++            digest.update((Path(cfg["dir"]) / "native/cache_hints.py").read_bytes())
++            digest.update((Path(cfg["dir"]) / "native/format_hints.py").read_bytes())
++            digest.update((Path(cfg["dir"]) / "native/texture_hints.py").read_bytes())
+         for name in ("x87_facts", "x87_mode_metadata", "analysis_facts", "indirect_targets", "discovery_evidence", "return_stack_facts"):
+             value = translate.get(name)
+             digest.update(name.encode() + b"\0")
+@@ -773,6 +777,9 @@
+         if key is not None:
+             command += ["--module", key]
+         subprocess.run(command, cwd=ROOT, check=True)
++        if key is None and cfg["game"]["id"] == "fable-tlc":
++            subprocess.run([sys.executable, Path(cfg["dir"]) / "native/cache_hints.py",
++                            destination, "--translation", source], check=True)
+ 
+ 
+ def web_site(game_dir, build_root, preset, cfg):

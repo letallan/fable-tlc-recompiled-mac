@@ -1,0 +1,42 @@
+--- a/runtime/call_trace.cpp
++++ b/runtime/call_trace.cpp
+@@ -87,6 +87,7 @@
+     uint32_t addr;
+     bool simulation;
+     bool hero_lookup;
++    bool trace_action;
+     bool measurement_display;
+     uint32_t index; // index into the owning table
+     const RecompModule *module;
+@@ -371,6 +372,15 @@
+     TraceState *st = &g_traces[slot];
+
+     ++st->calls;
++    if (st->trace_action) {
++        // Same monotonic clock as the Metal completion and simulation traces.
++        // Observe entry only. The original handler and its receiver are intact.
++        fprintf(stderr, "[battle] %.9f,%08x,%08x\n",
++                os_monotonic_ns() * 1e-9, st->addr, c->r[R_ECX]);
++        if (st->next) st->next(c, st->index);
++        else recomp_base_ptrs[st->index](c);
++        return;
++    }
+     if (st->hero_lookup) {
+         if (st->next) st->next(c, st->index);
+         else recomp_base_ptrs[st->index](c);
+@@ -705,6 +715,15 @@
+             if (g_trace_count > slot) g_traces[slot].measurement_display = true;
+         }
+     }
++    const char *battle = getenv("FABLE_TRACE_BATTLE");
++    if (pace && battle && !strcmp(battle, "1")) {
++        // Twinblade action entries, including the three BK_STUCK cycles.
++        for (uint32_t addr : {0x008c7f00u, 0x008c8380u, 0x008c87a0u}) {
++            const uint32_t slot = g_trace_count;
++            arm(nullptr, addr, "Twinblade action", nullptr, 0);
++            if (g_trace_count > slot) g_traces[slot].trace_action = true;
++        }
++    }
+     if (trace_player) {
+         for (uint32_t addr : {0x00487dc0u, 0x00487dd0u}) {
+             const uint32_t slot = g_trace_count;

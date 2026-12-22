@@ -1,0 +1,10 @@
+format=recomp-code-map-v3
+status=complete
+program=Eula.dll
+executable_sha256=b21ab97e0dd830d240e3f5de46df25f6817c98f2479e1b713f46ec51395ac7a1
+language=x86:LE:32:default
+image_base=7d000000
+functions=175
+instructions=8266
+instruction_bytes=24298
+provenance=provisional-sweep

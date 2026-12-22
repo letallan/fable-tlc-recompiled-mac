@@ -1,0 +1,204 @@
+--- a/graphics/compositor/src/presenter.rs
++++ b/graphics/compositor/src/presenter.rs
+@@ -49,8 +49,8 @@
+ #[repr(C)]
+ #[derive(Default)]
+ pub struct MailboxSelection {
+-    pub discarded: [*mut c_void; 2],
+-    pub readiness: [u32; 2],
++    pub discarded: [*mut c_void; 4],
++    pub readiness: [u32; 4],
+ }
+
+ #[derive(Default)]
+@@ -70,9 +70,17 @@
+     }
+
+     pub fn enqueue(&mut self, frame: FrameLease, viewport: i32) -> *mut c_void {
+-        let discarded = if self.frames.len() == 2 {
++        // Each simulated frame produces at most two displayed images.
++        // Leave the ordinary two-slot path unchanged for non-FG workloads.
++        let full = match self.frames.len() {
++            0 | 1 | 3 => false,
++            2 => frame.info(false).frame_id >> 62 != 3 &&
++                 self.frames.iter().all(|f| f.info(false).frame_id >> 62 != 3),
++            _ => true,
++        };
++        let discarded = if full {
+             let infos = self.infos(false);
+-            let Some(index) = evict(&infos[..2], viewport) else {
++            let Some(index) = evict(&infos[..self.frames.len()], viewport) else {
+                 return frame.transfer();
+             };
+             self.frames.remove(index).unwrap().transfer()
+@@ -92,7 +100,7 @@
+         }
+     }
+
+-    fn infos(&self, readiness: bool) -> [FrameInfo; 2] {
++    fn infos(&self, readiness: bool) -> [FrameInfo; 4] {
+         std::array::from_fn(|i| {
+             self.frames
+                 .get(i)
+@@ -131,7 +139,19 @@
+     }
+ }
+
++fn is_fable_pair(frames: &[FrameInfo]) -> bool {
++    frames.len() >= 2 && frames[0].native != 0 && frames[1].native != 0 &&
++        frames[0].frame_id >> 62 == 3 && frames[0].frame_id ^ (1u64 << 62) == frames[1].frame_id
++}
++
+ fn evict(frames: &[FrameInfo], viewport: i32) -> Option<usize> {
++    // When the display lags, prefer the completed game image to its midpoint.
++    if let Some(i) = frames.iter().position(|f| f.frame_id >> 62 == 3 && f.capture == 0) {
++        return Some(i);
++    }
++    if frames.len() > 2 {
++        return frames.iter().position(|f| f.capture == 0);
++    }
+     if frames
+         .first()
+         .is_some_and(|f| f.native != 0 && (viewport < 0 || (f.viewport != 0) == (viewport != 0)))
+@@ -164,6 +184,12 @@
+             _ => (None, 1 << i),
+         };
+     }
++    // Both members of a pair share a single submission fence. The first
++    // poll can return pending and the next poll can observe completion.
++    if buffered_display && is_fable_pair(frames) && eligible(&frames[0]) &&
++        frames[0].readiness == 0 && frames[1].readiness == 1 {
++        return (Some(0), 0);
++    }
+     // Two physical presentation slots can consume both sealed native frames in order.
+     if buffered_display && frames.first().is_some_and(|f| eligible(f) && f.native != 0 && f.readiness == 1) {
+         return (Some(0), 0);
+@@ -185,6 +211,49 @@
+         drops |= 1 << i;
+     }
+     (None, drops)
++}
++
++#[cfg(test)]
++mod pair_tests {
++    use super::*;
++    fn pair(first: u32, second: u32) -> [FrameInfo; 2] {
++        let real = FrameInfo { native: 1, frame_id: (1 << 63) | 9, readiness: second, ..Default::default() };
++        let intermediate = FrameInfo { frame_id: real.frame_id | (1 << 62), readiness: first, ..real };
++        [intermediate, real]
++    }
++
++    #[test]
++    fn fifo_only_for_buffered_native_presentation() {
++        let frames = pair(1, 1);
++        assert_eq!(select(&frames, -1, true), (Some(0), 0));
++        assert_eq!(select(&frames, -1, false), (Some(1), 1));
++        assert_eq!(select(&frames, 1, true), (None, 0));
++        assert_eq!(select(&frames[1..], -1, true), (Some(0), 0));
++    }
++
++    #[test]
++    fn fence_can_complete_between_polls() {
++        assert_eq!(select(&pair(0, 0), -1, true), (None, 0));
++        assert_eq!(select(&pair(0, 1), -1, true), (Some(0), 0));
++        assert_eq!(select(&pair(2, 1), -1, true), (Some(1), 1));
++        let mut unrelated = pair(0, 1);
++        unrelated[1].frame_id += 1;
++        assert_eq!(select(&unrelated, -1, true), (Some(1), 1));
++    }
++
++    #[test]
++    fn preserve_real_images_and_explicit_captures() {
++        let mut frames = pair(1, 1);
++        assert_eq!(evict(&frames, -1), Some(0));
++        let more = [frames[1], frames[0], frames[1], frames[0]];
++        assert_eq!(evict(&more, -1), Some(1));
++        assert_eq!(select(&more, -1, true), (Some(0), 0));
++        frames[0].capture = 1;
++        assert_eq!(evict(&frames, -1), Some(1));
++        frames[0].capture = 0;
++        frames[1].capture = 1;
++        assert_eq!(select(&frames, -1, true), (Some(1), 1));
++    }
+ }
+
+ #[derive(Default)]
+--- a/graphics/compositor/src/presenter/turn.rs
++++ b/graphics/compositor/src/presenter/turn.rs
+@@ -58,8 +58,8 @@
+ #[derive(Default)]
+ pub struct Selection {
+     pub frame: *mut c_void,
+-    pub discarded: [*mut c_void; 2],
+-    pub readiness: [u32; 2],
++    pub discarded: [*mut c_void; 4],
++    pub readiness: [u32; 4],
+     pub fallback: [*mut c_void; 3],
+     pub faults: u32,
+ }
+--- a/graphics/compositor/include/presenter.h
++++ b/graphics/compositor/include/presenter.h
+@@ -66,8 +66,8 @@
+ void rc_timeline_clear_cached(RcTimeline *timeline);
+ double rc_timeline_deadline(const RcTimeline *timeline, double now);
+ typedef struct RcMailboxSelection {
+-    void *discarded[2];
+-    uint32_t readiness[2];
++    void *discarded[4];
++    uint32_t readiness[4];
+ } RcMailboxSelection;
+ size_t rc_mailbox_len(const RcMailbox *mailbox);
+ void *rc_mailbox_frame(const RcMailbox *mailbox, size_t index);
+@@ -155,8 +155,8 @@
+ enum RcTurnFailure { RC_TURN_ENCODING_FAILED = 0, RC_TURN_NO_DRAWABLE = 1 };
+ typedef struct RcTurnSelection {
+     void *frame;
+-    void *discarded[2];
+-    uint32_t readiness[2];
++    void *discarded[4];
++    uint32_t readiness[4];
+     void *fallback[3];
+     uint32_t faults;
+ } RcTurnSelection;
+--- a/host/present_thread.cpp
++++ b/host/present_thread.cpp
+@@ -150,7 +150,7 @@
+                 surface.viewport(),
+                 uint8_t(offscreen),
+                 uint8_t(fake),
+-                uint8_t(duration_pacing),
++                uint8_t(duration_pacing && !display_clock.paired.load()),
+                 uint8_t(device && device->minimum_present_duration()),
+                 uint8_t(surface.pending()),
+                 uint8_t(buffered_display(ts))};
+@@ -208,9 +208,9 @@
+     double now() const {                        // mutex held
+         return fake ? fake_now : device ? device->now_seconds() : 0.0;
+     }
+-    // Up to three display submissions, two mailbox frames, a writer and history.
++    // Up to three flights, two pairs in the mailbox, a writer and history.
+     // Offscreen and the single-flight control still use only four targets.
+-    std::array<std::shared_ptr<Target>, 7> targets;
++    std::array<std::shared_ptr<Target>, 9> targets;
+     size_t flight_limit = 1;
+     std::shared_ptr<Frame> writing;
+     PresentOwner presenter;
+@@ -588,7 +588,8 @@
+         }
+         requested_w = rw;
+         auto free_slot = [&]() -> int {
+-            for (size_t i = 0; i < (flight_limit == 1 ? 4 : flight_limit + 4); ++i)
++            const auto capacity = flight_limit == 1 ? 4 : flight_limit + (display_clock.paired.load() ? 6 : 4);
++            for (size_t i = 0; i < capacity; ++i)
+                 if (!targets[i] || targets[i].use_count() == 1)
+                     return int(i);
+             return -1;
+@@ -782,7 +783,7 @@
+                 return nullptr;
+             const auto selection = rc_presenter_admit(presenter.value, input);
+             f = PresentFrameLease::borrow(selection.frame);
+-            for (size_t i = 0; i < 2; ++i) {
++            for (size_t i = 0; i < std::size(selection.discarded); ++i) {
+                 auto old = PresentFrameLease::take(selection.discarded[i]);
+                 if (!old)
+                     continue;

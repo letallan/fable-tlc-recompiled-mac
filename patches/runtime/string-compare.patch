@@ -1,0 +1,24 @@
+--- a/runtime/kernel32.cpp
++++ b/runtime/kernel32.cpp
+@@ -4605,6 +4605,13 @@
+     for (uint32_t i = 0; i < n; ++i)
+         wr16(dst + 2 * i, s[i]);
+     set_eax(c, n);
++}
++
++void k_lstrcmpiA(X86 *c) {
++    std::string first = lower(gm_str(arg(c, 0)));
++    std::string second = lower(gm_str(arg(c, 1)));
++    int order = first.compare(second);
++    set_eax(c, (order > 0) - (order < 0));
+ }
+ 
+ void k_CompareStringA(X86 *c) {
+@@ -6071,6 +6078,7 @@
+     {"KERNEL32.dll", "GetStringTypeExW", 5, k_GetStringTypeExW},
+     {"KERNEL32.dll", "LCMapStringA", 6, k_LCMapStringA},
+     {"KERNEL32.dll", "LCMapStringW", 6, k_LCMapStringW},
++    {"KERNEL32.dll", "lstrcmpiA", 2, k_lstrcmpiA},
+     {"KERNEL32.dll", "CompareStringA", 6, k_CompareStringA},
+     {"KERNEL32.dll", "CompareStringW", 6, k_CompareStringW},
+     {"KERNEL32.dll", "GetLocaleInfoA", 4, k_GetLocaleInfoA},

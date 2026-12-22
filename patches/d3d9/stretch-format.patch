@@ -1,0 +1,14 @@
+--- a/graphics/d3d8-wgpu/src/d3d9/copy.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/copy.rs
+@@ -537,7 +537,10 @@
+     let same_format = src.format == dst.format;
+     let same_extent =
+         src_rect.width() == dst_rect.width() && src_rect.height() == dst_rect.height();
+-    if same_format && same_extent {
++    // A native backbuffer and an offscreen render target can both report
++    // A8R8G8B8 while storing BGRA8 and RGBA8 respectively. Let the sampled
++    // blit perform that channel mapping, even for an unscaled copy.
++    if same_format && same_extent && wgpu_format(src, OP)? == wgpu_format(dst, OP)? {
+         return raw_copy(gpu, src, src_rect, dst, dst_rect, OP);
+     }
+     if !same_format && !supports_format_conversion(src.format, dst.format) {

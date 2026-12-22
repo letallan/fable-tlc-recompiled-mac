@@ -1,0 +1,217 @@
+--- a/graphics/d3d8-wgpu/src/d3d9/draw.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw.rs
+@@ -2007,8 +2007,147 @@
+     spare: Option<DrawBatch>,
+ }
+
++pub(crate) mod fable_camera {
++    use super::*;
++    use std::sync::OnceLock;
++    pub(crate) fn enabled() -> bool {
++        static CHECK: OnceLock<bool> = OnceLock::new();
++        *CHECK.get_or_init(|| std::env::var("FABLE_FX_INTERPOLATE").as_deref() == Ok("1")
++            || std::env::var("FABLE_FX_SCALER").as_deref() == Ok("temporal")
++            || diagnostic())
++    }
++    pub(crate) fn diagnostic() -> bool {
++        static CHECK: OnceLock<bool> = OnceLock::new();
++        *CHECK.get_or_init(|| std::env::var("FABLE_FX_TRACE").as_deref() == Ok("1"))
++    }
++    pub(crate) fn sampled_depth() -> wgpu::TextureUsages {
++        if enabled() { wgpu::TextureUsages::TEXTURE_BINDING } else { wgpu::TextureUsages::empty() }
++    }
++
++    fn family(ident: u64) -> usize {
++        match ident {
++            0x062b83da211e3ec2 | 0xab6c4913aa3c4f6a | 0x05cc2d0e7f495f7c
++            | 0xc38592cd6516dd3f | 0x8ed0bb36a563eaeb | 0xb9aa501861d06ee9
++            | 0x3acb2a06dc6a5f69 | 0x2baba7ad24da67bd | 0x1515c8a452149c65
++            | 0x52eec87788df0efc | 0x412f7fa1df2469df | 0xf7595c68d2038d6a
++            | 0x85caba1cf61aa767 | 0x96ef777efb80a897 | 0xa100ba43ce7bbecd
++            | 0x81bdd09274625c54 | 0x8d0bcd30374bfda9 | 0x55c3be425ef04dd1
++            | 0xa3e96a5b73d245ff | 0x4d675a4449abca6a | 0xb88d75a2360638e6
++            | 0x55a3fd989ffcf490 | 0xa6bbef06ad37ceda | 0x354411796de88e42
++            | 0x26507740883a0809 | 0x047ee7f403af7bcd | 0xbcbaab5d5786b29d
++            | 0x8f6dce9156d63121 | 0xb8404fe33d59aa8d | 0x1ab184dd4b2073b1
++            | 0x71a0ddd650938d7e | 0x8d0d7fc42378e853 | 0x7c5bb544d8d5924f => 1, // LANDSCAPE_FOREGROUND
++            0xb452fb818f8f73f1 | 0xbaa4aad66b9b0ad9 => 2, // LANDSCAPE_BACKGROUND
++            0xe3ff21cef09ca3c9 | 0x3b5778d790de3d9f | 0xb90d6dc4cab78737
++            | 0xe09fc20659a92306 | 0x6f593db211594d8b | 0x307a2d38360351c3 => 3, // REPEATED_MESH
++            0x3024e98e5acb3ec3 | 0x0db222ea79d18817 | 0x9131b6d5a2c064d0
++            | 0x7bbbefcb920a1898 | 0x902bf313afd0667c | 0xc372adc68e6156cd
++            | 0xcef6261a2ef8f933 | 0x5846e4efde119bfd | 0xd837ba0b38da17e2
++            | 0x7468a1309df961d6 | 0xa2a2a86f08f80d12 | 0x8134c5fcf5cf3e0e
++            | 0x0495608394022959 | 0x4367b0a6d4ac7d78 | 0x2ec5ffc51d5789e8
++            | 0x24b4a1572550b327 | 0x41d54768eba9e556 | 0x07aa961c0d6fd7ae
++            | 0x09c31a712121af42 | 0xfb6237512f9f3b5f | 0x66f6d13b4d0d4570
++            | 0x002745abaa842d2d | 0xe2a41b30a8593ae1 | 0x9cb583a3b625e9ea
++            | 0x87403fb4ce66a7d2 | 0x7a73abc305052591 | 0xc06a50d782febbc8
++            | 0xa0221c8c7e3e880a | 0x4175cfa1279f6cae | 0x48f3e04a2b87c615
++            | 0xfa1d1e8b02f8ced1 | 0xcd29a9286e72fe47 | 0x14fcdbace6d0e072
++            | 0xf252eb621255d74a | 0x21c515686e232392 | 0x170eefd1b2a44112
++            | 0x68e943e634252832 | 0xdc513f7cfc3f02f7 | 0x0f05cc16e136a8f3
++            | 0x827961793487be54 | 0x5989b6c7b523d25e | 0x7b85688a4fe9c82c
++            | 0x710aca1f42a8f1ab | 0x7e8721b6b5351550 | 0x97dabb8db3dd3e51
++            | 0xfb9d65341ab6d245 | 0xca65cbb934b6f1da | 0x07be015ef69f39ab
++            | 0x75b4251f4e723e41 | 0xf39b8dfb26b5d79e | 0x79e8a203ced95c07
++            | 0xcbe33dc572d0c394 | 0xd7fa7493e13edb1e | 0x76059e8803fce6c3
++            | 0x887d391fa9bd1fae | 0x6a7c16838e434143 | 0xe023bc4bb9b2fbf2
++            | 0xba31f7c09b69f8eb | 0x353a9d15572cc46a | 0x5f90b2724d4f36d3
++            | 0x92d28bb5985e3de2 | 0x6cd255f78bfbe4c5 | 0xb13e959007e9acc0
++            | 0x3ba770b094212624 | 0xb48f19babc86087e | 0x25ff79722ae2fbfa
++            | 0xfd2de1a02019d6cb | 0x407f77954ce46a35 | 0xe8361ba2938be2e5 => 4, // PALSKIN
++            0x0493fcf46985c175 | 0x0c6d8080876179f7 | 0x9259391f435d0ca9
++            | 0x7c4177e4d44322cd | 0x048a011b3ddeff43 | 0x0cdae85a7b5501bc
++            | 0xd5362a1a0a04e41b | 0x1c187f7937657a83 | 0xeedd9d46c784c881
++            | 0x004714f22ded3537 | 0xb7d8731415c950f9 => 5, // STATIC_DIRLIGHT_FOG
++            0xde3655a12e9a72ef => 6, // OUTER_SKY
++            0x625625b39f3678b8 => 7, // INNER_SKY
++            _ => 0,
++        }
++    }
++
++    #[derive(Default)]
++    pub(crate) struct Capture {
++        pub depth: Option<wgpu::Texture>,
++        pub camera: [f32; 20],
++        pub family: usize,
++        sampled: u32,
++        pub frame: u64,
++    }
++
++    impl Capture {
++        pub(super) fn observe(
++            &mut self,
++            frame: u64,
++            vs: Option<&super::super::shader::ShaderRecord>,
++            state: &D3d9State,
++            snapshot: &DrawSnapshot,
++        ) {
++            let Some(vs) = vs else { return };
++            let Some(depth) = snapshot.depth.as_ref() else { return };
++            if depth.width < 600 || depth.height < 400 || depth.width <= depth.height ||
++               depth.width != snapshot.target.width || depth.height != snapshot.target.height ||
++               depth.texture.sample_count() != 1 || depth.texture.depth_or_array_layers() != 1 {
++                return;
++            }
++            let group = family(vs.key.bank_id());
++            if group == 0 { return }
++            let trace = diagnostic() && frame % 120 == 0 && self.sampled & (1 << group) == 0;
++            if !trace && (group > 3 || (self.family != 0 && group >= self.family)) { return }
++            let Ok(bytes) = state.constants_f_bytes(false, 9) else { return };
++            let bank: &[f32] = bytemuck::cast_slice(bytes);
++            if trace {
++                self.sampled |= 1 << group;
++                eprintln!("[fable-camera] frame={frame} group={group} vs={:016x} size={}x{} depth={:?} write={} vp={:?} c4_8={:?}",
++                    vs.key.bank_id(), depth.width, depth.height, depth.texture.format(), rs(state, 14), (state.viewport().width, state.viewport().height, state.viewport().min_z, state.viewport().max_z), &bank[16..36]);
++            }
++            let vp = state.viewport();
++            if group <= 3 && (self.family == 0 || group < self.family) && rs(state, 14) != 0 &&
++                vp.x == 0 && vp.y == 0 && vp.width == depth.width && vp.height == depth.height &&
++                vp.min_z == 0. && vp.max_z == 1. {
++                self.frame = frame;
++                self.family = group;
++                self.depth = Some(depth.texture.clone());
++                self.camera.copy_from_slice(&bank[16..36]);
++                if group == 3 {
++                    // Repeated meshes use world coordinates. Convert their
++                    // transform to the landscape's eye-relative convention.
++                    for start in [4usize, 8, 12, 16] {
++                        for i in 0..3 {
++                            self.camera[start + 3] += self.camera[start + i] * self.camera[i];
++                        }
++                    }
++                }
++            }
++        }
++
++        pub(crate) fn before_clear(&mut self, depth: Option<&SurfaceView>, flags: u32) {
++            if flags & 2 != 0 && self.depth.is_some() && depth.is_some_and(|d| Some(&d.texture) == self.depth.as_ref()) {
++                self.sampled |= 1 << 16;
++            }
++        }
++        pub(super) fn finish(&mut self, frame: u64) -> Option<Self> {
++            if diagnostic() && frame % 120 == 0 {
++                eprintln!("[fable-camera] summary frame={frame} family={} mask={:x} cleared={}",
++                    self.family, self.sampled, (self.sampled >> 16) != 0);
++            }
++            let capture = std::mem::take(self);
++            (capture.family != 0 && (capture.sampled >> 16) == 0).then_some(capture)
++        }
++    }
++}
++
+ #[derive(Default)]
+ pub(crate) struct D3d9DrawState {
++    pub(crate) camera: fable_camera::Capture,
++    pub(crate) last_camera: Option<fable_camera::Capture>,
+     shaders: LruCache<String, wgpu::ShaderModule, 512, { 32 << 20 }>,
+     shader_variants: LruCache<ShaderVariantKey, Arc<CachedShaderSource>, 512, { 32 << 20 }>,
+     samplers: LruCache<SamplerKey, wgpu::Sampler, 128>,
+@@ -2076,6 +2215,8 @@
+
+     fn clear(&mut self, reason: &str) {
+         self.log_cache_clear(reason);
++        self.camera = Default::default();
++        self.last_camera = None;
+         self.fable_warm = None;
+         self.warmed.clear();
+         self.memos.clear();
+@@ -2170,6 +2311,7 @@
+         self.module_ms = 0.0;
+         self.pipeline_ms = 0.0;
+         self.interpreter_frame = uber::FrameCounters::default();
++        if fable_camera::enabled() { self.last_camera = self.camera.finish(self.frame); }
+         self.frame += 1;
+         self.trace_frame_draw = 0;
+         self.mvp_capture.end_frame();
+@@ -3113,6 +3255,7 @@
+             ps.map(|s| fingerprint(&s.code))
+         );
+     }
++    if fable_camera::enabled() { draw.camera.observe(draw.frame, vs, state, snapshot); }
+     let selection = uber::select(gpu, draw, state, snapshot, vs, ps)?;
+     let covered = selection.family.is_some();
+     let geometry_started = (trace_compilation() || FRAME_TRACE.get().is_some()).then(Instant::now);
+--- a/graphics/d3d8-wgpu/src/d3d9.rs
++++ b/graphics/d3d8-wgpu/src/d3d9.rs
+@@ -1545,7 +1545,8 @@
+             sample_count: 1,
+             dimension: wgpu::TextureDimension::D2,
+             format: wgpu_format,
+-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
++            usage: draw::fable_camera::sampled_depth()
++                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                 | wgpu::TextureUsages::COPY_SRC
+                 | wgpu::TextureUsages::COPY_DST,
+             view_formats: &[],
+@@ -5321,6 +5322,9 @@
+             }
+         }
+     }
++    if draw::fable_camera::enabled() {
++        device.draw.camera.before_clear(depth.as_ref(), flags);
++    }
+     match gpu.validate("Clear", || {
+         draw::clear(
+             &gpu,
+--- a/graphics/d3d8-wgpu/src/d3d9/resource.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/resource.rs
+@@ -988,7 +988,7 @@
+ fn texture_wgpu_usage(format: u32, usage: u32, autogen: bool) -> wgpu::TextureUsages {
+     let depth_format = format::is_depth(format);
+     let mut out = wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC;
+-    if !depth_format || format::sampleable_depth(format) {
++    if !depth_format || format::sampleable_depth(format) || super::draw::fable_camera::enabled() {
+         out |= wgpu::TextureUsages::TEXTURE_BINDING;
+     }
+     if usage & D3DUSAGE_RENDERTARGET != 0 || depth_format || autogen {
+@@ -1008,7 +1008,7 @@
+ fn surface_wgpu_usage(format: u32) -> wgpu::TextureUsages {
+     let depth_format = format::is_depth(format);
+     let mut out = wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC;
+-    if !depth_format {
++    if !depth_format || super::draw::fable_camera::enabled() {
+         out |= wgpu::TextureUsages::TEXTURE_BINDING;
+     }
+     if !format::is_block(format) {

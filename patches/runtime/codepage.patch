@@ -1,0 +1,37 @@
+--- a/runtime/kernel32_wide.cpp
++++ b/runtime/kernel32_wide.cpp
+@@ -777,6 +777,26 @@
+ void k_EnumCalendarInfoW(X86 *c) {
+     enumerate_text(c, "1");
+ }
++void k_GetCPInfoExA(X86 *c) {
++    uint32_t cp = arg(c, 0), out = arg(c, 2);
++    if (!cp || cp == 3) cp = 1252;
++    if (cp == 1) cp = 437;
++    const char *name = cp == 1252 ? "1252 (ANSI - Latin I)" :
++                       cp == 437 ? "437 (OEM - United States)" :
++                       cp == 65001 ? "Unicode (UTF-8)" : nullptr;
++    if (!name || arg(c, 1) || !out || !gm_valid(out, 284)) {
++        set_last_error(87);
++        set_eax(c, 0);
++        return;
++    }
++    memset(g_mem + out, 0, 284);
++    wr32(out, cp == 65001 ? 4 : 1);
++    wr8(out + 4, '?');
++    wr16(out + 18, '?');
++    wr32(out + 20, cp);
++    gm_put_str(out + 24, name, 260);
++    set_eax(c, 1);
++}
+ void k_GetCPInfoExW(X86 *c) {
+     uint32_t p = arg(c, 2);
+     if (!p || !gm_valid(p, 544)) {
+@@ -1175,6 +1195,7 @@
+     {"KERNEL32.dll", "SetThreadLocale", 1, k_SetThreadLocale},
+     {"KERNEL32.dll", "EnumSystemLocalesW", 2, k_EnumSystemLocalesW},
+     {"KERNEL32.dll", "EnumCalendarInfoW", 4, k_EnumCalendarInfoW},
++    {"KERNEL32.dll", "GetCPInfoExA", 3, k_GetCPInfoExA},
+     {"KERNEL32.dll", "GetCPInfoExW", 3, k_GetCPInfoExW},
+     {"KERNEL32.dll", "GetUserDefaultUILanguage", 0, k_GetUserDefaultUILanguage},
+     {"KERNEL32.dll", "GetSystemDefaultUILanguage", 0, k_GetSystemDefaultUILanguage},

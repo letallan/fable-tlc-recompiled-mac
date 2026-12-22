@@ -1,0 +1,238 @@
+--- a/graphics/d3d8-wgpu/src/d3d9.rs
++++ b/graphics/d3d8-wgpu/src/d3d9.rs
+@@ -284,22 +284,7 @@
+     epoch: u64,
+     // Dense list in stage order, matched by both slot number and resource.
+     active: draw::BoundTextures,
+-    bindings: [Option<ActiveBinding>; state::MAX_SAMPLERS],
+-    by_id: FastMap<u32, CachedBinding>,
+-}
+-
+-struct ActiveBinding {
+-    locks: Option<DrawLocks>,
+-    id: u32,
+-    lod: Option<Arc<AtomicU32>>,
+-}
+-
+-#[derive(Clone)]
+-struct CachedBinding {
+-    locks: Option<DrawLocks>,
+-    id: u32,
+-    lod: Option<Arc<AtomicU32>>,
+-    binding: draw::BoundTexture,
++    by_id: FastMap<u32, Arc<draw::TextureBinding>>,
+ }
+
+ struct RestorePlan {
+@@ -2050,16 +2035,12 @@
+     if let Some(textures) = &mut device.draw_textures {
+         textures.by_id.remove(&id);
+         let len = textures.active.len();
+-        if let Some(first) = textures.bindings[..len].iter()
+-            .position(|entry| entry.as_ref().is_some_and(|b| b.id == id))
++        if let Some(first) = textures.active.iter().position(|b| b.id == id)
+         {
+             stats::record(|s| {
+                 s.texture_epoch_invalidations += 1;
+                 s.texture_invalidated_slots += (len - first) as u64;
+             });
+-            for old in &mut textures.bindings[first..len] {
+-                *old = None;
+-            }
+             textures.active.truncate(first);
+         }
+     }
+@@ -4769,7 +4750,11 @@
+     }
+ }
+
+-fn resolve_binding(device: &D3d9Device, id: u32, stage: u32) -> Result<CachedBinding, RenderError> {
++fn resolve_binding(
++    device: &D3d9Device,
++    id: u32,
++    stage: u32,
++) -> Result<Arc<draw::TextureBinding>, RenderError> {
+     let (texture, kind, format, width, height, lod) = match device.registry.get(&id) {
+         Some(GpuRegistryEntry::Texture {
+             texture,
+@@ -4825,9 +4810,10 @@
+         }
+     };
+     let is_depth = format::is_depth(format);
+-    let binding = draw::BoundTexture {
+-        stage,
+-        texture: texture.clone(),
++    Ok(Arc::new(draw::TextureBinding {
++        id,
++        locks: device.locks.get(&id).cloned(),
++        lod_source: lod,
+         view: sampling_view(&device.view_cache, &texture, kind, is_depth),
+         width,
+         height,
+@@ -4835,67 +4821,57 @@
+         cube: kind == resource::TextureKind::Cube,
+         volume: kind == resource::TextureKind::Volume,
+         format,
+-        lod: lod.as_ref().map_or(0, |lod| lod.load(Ordering::Acquire)),
+         levels: texture.mip_level_count(),
+-    };
+-    Ok(CachedBinding { id, lod, binding, locks: device.locks.get(&id).cloned() })
++        texture,
++    }))
+ }
+
+ fn bound_textures_cached(
+     device: &D3d9Device,
+     textures: &mut DrawTextures,
+ ) -> Result<(), RenderError> {
+-    let DrawTextures { active, bindings, by_id, .. } = textures;
++    let DrawTextures { active, by_id, .. } = textures;
+     let mut slot = 0;
+     for (stage, &id) in device.state.texture_slots().iter().enumerate() {
+         if id == 0 {
+             continue;
+         }
+         let stage = stage as u32;
+-        let same = bindings[slot].as_ref().is_some_and(|b| b.id == id)
+-            && active[slot].stage == stage;
+-        if same {
++        if active.get(slot).is_some_and(|b| b.id == id && b.stage == stage) {
+             stats::record(|s| s.texture_hits += 1);
+         } else {
+             stats::record(|s| {
+-                if bindings[slot].is_some() {
++                if slot < active.len() {
+                     s.texture_changed_misses += 1;
+                 } else {
+                     s.texture_cold_misses += 1;
+                 }
+             });
+-            let mut cached = match by_id.get(&id) {
+-                Some(known) => known.clone(),
++            let binding = match by_id.get(&id) {
++                Some(known) => Arc::clone(known),
+                 None => {
+                     let resolved = resolve_binding(device, id, stage)?;
+                     if by_id.len() >= 4096 {
+                         by_id.clear();
+                     }
+-                    by_id.insert(id, resolved.clone());
++                    by_id.insert(id, Arc::clone(&resolved));
+                     resolved
+                 }
+             };
+-            cached.binding.stage = stage;
+-            bindings[slot] = Some(ActiveBinding {
+-                id: cached.id,
+-                lod: cached.lod,
+-                locks: cached.locks,
+-            });
++            let next = draw::BoundTexture { stage, lod: 0, binding };
+             if slot < active.len() {
+-                active[slot] = cached.binding;
++                active[slot] = next;
+             } else {
+-                active.push(cached.binding);
++                active.push(next);
+             }
+         }
+-        let bound = bindings[slot].as_ref().expect("active texture slot");
++        // Cache handles, never lock values or per-draw LOD.
++        let bound = &mut active[slot];
+         check_locks(bound.locks.as_ref(), "Draw texture")?;
+-        if let Some(lod) = &bound.lod {
+-            active[slot].lod = lod.load(Ordering::Acquire);
++        if let Some(lod) = &bound.lod_source {
++            bound.lod = lod.load(Ordering::Acquire);
+         }
+         slot += 1;
+-    }
+-    for old in &mut bindings[slot..active.len()] {
+-        *old = None;
+     }
+     active.truncate(slot);
+     Ok(())
+@@ -5039,13 +5015,12 @@
+                 if let Some(textures) = &previous {
+                     s.texture_epoch_invalidations += 1;
+                     s.texture_invalidated_slots +=
+-                        textures.bindings.iter().filter(|b| b.is_some()).count() as u64;
++                        textures.active.len() as u64;
+                 }
+             });
+             Box::new(DrawTextures {
+                 epoch: device.registry_epoch,
+                 active: draw::BoundTextures::new(),
+-                bindings: Default::default(),
+                 by_id: Default::default(),
+             })
+         }
+--- a/graphics/d3d8-wgpu/src/d3d9/draw.rs
++++ b/graphics/d3d8-wgpu/src/d3d9/draw.rs
+@@ -304,9 +304,12 @@
+ pub(crate) type BoundTextures = SmallVec<[BoundTexture; 4]>;
+ pub(crate) type Streams = SmallVec<[StreamData; 2]>;
+
+-#[derive(Clone, PartialEq)]
+-pub(crate) struct BoundTexture {
+-    pub stage: u32,
++// One shared allocation per resolved resource. Memos own this allocation,
++// so the address cannot be recycled while a matching memo still exists.
++pub(crate) struct TextureBinding {
++    pub(super) id: u32,
++    pub(super) locks: Option<super::DrawLocks>,
++    pub(super) lod_source: Option<Arc<std::sync::atomic::AtomicU32>>,
+     pub texture: wgpu::Texture,
+     pub view: wgpu::TextureView,
+     pub width: u32,
+@@ -315,8 +318,30 @@
+     pub cube: bool,
+     pub volume: bool,
+     pub format: u32,
++    pub levels: u32,
++}
++
++#[derive(Clone)]
++pub(crate) struct BoundTexture {
++    pub stage: u32,
+     pub lod: u32,
+-    pub levels: u32,
++    pub(super) binding: Arc<TextureBinding>,
++}
++
++impl std::ops::Deref for BoundTexture {
++    type Target = TextureBinding;
++
++    fn deref(&self) -> &TextureBinding {
++        &self.binding
++    }
++}
++
++impl PartialEq for BoundTexture {
++    fn eq(&self, other: &Self) -> bool {
++        self.stage == other.stage
++            && self.lod == other.lod
++            && Arc::ptr_eq(&self.binding, &other.binding)
++    }
+ }
+
+ pub(crate) struct StreamData {
+@@ -572,18 +597,6 @@
+ }
+
+ fn append_f32_le(out: &mut Vec<u8>, values: &[f32]) {
+-    if cfg!(target_endian = "little") {
+-        out.extend_from_slice(bytemuck::cast_slice(values));
+-    } else {
+-        let start = out.len();
+-        out.resize(start + values.len() * 4, 0);
+-        for (destination, value) in out[start..].chunks_exact_mut(4).zip(values) {
+-            destination.copy_from_slice(&value.to_le_bytes());
+-        }
+-    }
+-}
+-
+-fn append_u32_le(out: &mut Vec<u8>, values: &[u32]) {
+     if cfg!(target_endian = "little") {
+         out.extend_from_slice(bytemuck::cast_slice(values));
+     } else {
