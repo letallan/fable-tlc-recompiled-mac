@@ -1,6 +1,6 @@
 # Fable TLC Recompiled for Mac · Preview 4
 
-[Download the installer](https://github.com/letallan/fable-tlc-recompiled-mac/releases/download/v0.1.0-preview.4/Fable-TLC-Recompiler-0.1.0-preview.4-macOS-arm64.zip) · [Watch the trailer](https://fable-tlc-mac.knobbyghat128.chatgpt.site/#trailer) · [Скачать и установить по-русски](https://fable-tlc-mac.knobbyghat128.chatgpt.site/?lang=ru#install)
+[Download the installer](https://github.com/letallan/fable-tlc-recompiled-mac/releases/download/v0.1.0-preview.4/Fable-TLC-Recompiler-0.1.0-preview.4-macOS-arm64.zip) · [Watch the trailer](https://fable-tlc-mac.comfortingwatermelon512.chatgpt.site/?lang=en#trailer) · [Скачать и установить по-русски](https://fable-tlc-mac.comfortingwatermelon512.chatgpt.site/?lang=ru#install)
 
 **For players** — Choose the ZIP ending in **macOS-arm64.zip**. The **source.zip** file is for developers. Bring an Apple Silicon Mac, about 15 GB of free space and the unmodified English Windows files for [Fable: The Lost Chapters on Steam](https://store.steampowered.com/app/204030/). Game files, recompiled game code and translations stay on your Mac.
 
@@ -32,7 +32,7 @@ We checked eight resolution and scale combinations across 16∶9, 16∶10, 4∶3
 
 ## По-русски · Preview 4
 
-[Скачать установщик](https://github.com/letallan/fable-tlc-recompiled-mac/releases/download/v0.1.0-preview.4/Fable-TLC-Recompiler-0.1.0-preview.4-macOS-arm64.zip) · [Трейлер](https://fable-tlc-mac.knobbyghat128.chatgpt.site/?lang=ru#trailer) · [Замеры](https://fable-tlc-mac.knobbyghat128.chatgpt.site/?lang=ru#benchmarks)
+[Скачать установщик](https://github.com/letallan/fable-tlc-recompiled-mac/releases/download/v0.1.0-preview.4/Fable-TLC-Recompiler-0.1.0-preview.4-macOS-arm64.zip) · [Трейлер](https://fable-tlc-mac.comfortingwatermelon512.chatgpt.site/?lang=ru#trailer) · [Замеры](https://fable-tlc-mac.comfortingwatermelon512.chatgpt.site/?lang=ru#benchmarks)
 
 **Для игры** нужен архив **macOS-arm64.zip**. Архив **source.zip** предназначен для разработчиков. Подготовьте Mac с Apple Silicon, около 15 ГБ свободного места и оригинальную папку английской Windows-версии [Fable: The Lost Chapters из Steam](https://store.steampowered.com/app/204030/). Игра, сгенерированный код и переводы в комплект не входят.
 

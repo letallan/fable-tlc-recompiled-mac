@@ -1,11 +1,11 @@
 <p align="center">
-  <a href="https://fable-tlc-mac.knobbyghat128.chatgpt.site/"><img src="docs/images/albion.svg" width="100%" alt="Fable: The Lost Chapters · Recompiled for Mac"></a>
+  <a href="https://fable-tlc-mac.comfortingwatermelon512.chatgpt.site/?lang=en"><img src="docs/images/albion.svg" width="100%" alt="Fable: The Lost Chapters · Recompiled for Mac"></a>
 </p>
 
 <p align="center">
   <strong><a href="https://github.com/letallan/fable-tlc-recompiled-mac/releases/download/v0.1.0-preview.4/Fable-TLC-Recompiler-0.1.0-preview.4-macOS-arm64.zip">Download the Mac installer</a></strong> ·
-  <a href="https://fable-tlc-mac.knobbyghat128.chatgpt.site/#trailer">Watch the trailer</a> ·
-  <a href="https://fable-tlc-mac.knobbyghat128.chatgpt.site/#press">Press kit</a> ·
+  <a href="https://fable-tlc-mac.comfortingwatermelon512.chatgpt.site/?lang=en#trailer">Watch the trailer</a> ·
+  <a href="https://fable-tlc-mac.comfortingwatermelon512.chatgpt.site/?lang=en#press">Press kit</a> ·
   <a href="README.ru.md">По-русски</a>
 </p>
 
